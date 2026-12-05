@@ -311,13 +311,21 @@ jobs:
           fts_replacements = {
               "struct device *getDev()": "struct device *getDev(void)",
               "struct i2c_client *getClient()": "struct i2c_client *getClient(void)",
-              "char *timestamp()": "char *timestamp(void)",
           }
           for old_sig, new_sig in fts_replacements.items():
               if old_sig not in fts_io:
                   raise SystemExit(f"Expected FTS function declaration not found: {old_sig}")
               fts_io = fts_io.replace(old_sig, new_sig, 1)
           fts_io_path.write_text(fts_io)
+
+          # timestamp() is implemented in ftsTime.c, not ftsIO.c.
+          fts_time_path = Path("drivers/input/touchscreen/st/fts_lib/ftsTime.c")
+          fts_time = fts_time_path.read_text()
+          old_timestamp_sig = "char *timestamp()"
+          new_timestamp_sig = "char *timestamp(void)"
+          if old_timestamp_sig not in fts_time:
+              raise SystemExit("Expected timestamp declaration not found in ftsTime.c; refusing to patch.")
+          fts_time_path.write_text(fts_time.replace(old_timestamp_sig, new_timestamp_sig, 1))
           PY_COMPAT
 
           grep -n -A5 -B2 'movz.*x7, #1' arch/arm64/crypto/aes-modes.S

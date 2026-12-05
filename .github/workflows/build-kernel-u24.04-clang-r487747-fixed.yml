@@ -406,7 +406,7 @@ jobs:
           "CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
           "HOSTCFLAGS=-fcommon"
           "HOSTCXXFLAGS=-fcommon"
-         )
+          )
 
           if [[ -n "${CUSTOM_CMDS:-}" ]]; then
             read -r -a CUSTOM_ARGS <<< "$CUSTOM_CMDS"

@@ -277,10 +277,37 @@ jobs:
           if old_sig not in sysopt:
               raise SystemExit("Expected smt_sysopt_init declaration not found; refusing to patch.")
           sysopt_path.write_text(sysopt.replace(old_sig, new_sig, 1))
+
+          # ProductConfig.h is an optional product-generated header. The source
+          # already provides safe defaults (both FEAT_* macros become 0) when
+          # the header is absent, so include it only when it exists.
+          avc_path = Path("security/selinux/avc.c")
+          avc = avc_path.read_text()
+          old_include = "#include <config/ProductConfig.h>"
+          new_include = (
+              "#if __has_include(<config/ProductConfig.h>)\n"
+              "#include <config/ProductConfig.h>\n"
+              "#endif"
+          )
+          if old_include not in avc:
+              raise SystemExit("Expected ProductConfig.h include not found; refusing to patch.")
+          avc_path.write_text(avc.replace(old_include, new_include, 1))
+
+          # Clang 22 diagnoses this legacy empty parameter list under
+          # -Werror=strict-prototypes. Adding void preserves the function ABI.
+          task_mmu_path = Path("fs/proc/task_mmu.c")
+          task_mmu = task_mmu_path.read_text()
+          old_swap_sig = "unsigned long sum_storage_swap_out ()"
+          new_swap_sig = "unsigned long sum_storage_swap_out(void)"
+          if old_swap_sig not in task_mmu:
+              raise SystemExit("Expected sum_storage_swap_out declaration not found; refusing to patch.")
+          task_mmu_path.write_text(task_mmu.replace(old_swap_sig, new_swap_sig, 1))
           PY_COMPAT
 
           grep -n -A5 -B2 'movz.*x7, #1' arch/arm64/crypto/aes-modes.S
           grep -n 'smt_sysopt_init(void)' kernel/cgroup/smart_sysopt.c
+          grep -n 'sum_storage_swap_out(void)' fs/proc/task_mmu.c
+          grep -n -A3 -B1 '__has_include(<config/ProductConfig.h>)' security/selinux/avc.c
 
       - name: Download source boot image
         if: env.BUILD_BOOT_IMG == 'true'

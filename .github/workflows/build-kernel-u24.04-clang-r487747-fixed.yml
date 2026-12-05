@@ -233,7 +233,7 @@ jobs:
           new = (
               "#define BUILD_SALT " + slash + "\n"
               "       ELFNOTE_START(Linux, LINUX_ELFNOTE_BUILD_SALT, \"a\") " + slash + "\n"
-              "       .asciz CONFIG_BUILD_SALT " + slash + "\n"
+              "       .asciz CONFIG_BUILD_SALT ; " + slash + "\n"
               "       ELFNOTE_END"
           )
           if old not in s:

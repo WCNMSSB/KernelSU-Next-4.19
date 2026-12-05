@@ -1,0 +1,451 @@
+name: Build kernel by clang-r487747（new）
+
+on:
+  watch:
+    types: [started]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build Kernel by ${{ github.actor }}
+    runs-on: ubuntu-24.04
+    if: github.event.repository.owner.id == github.event.sender.id
+
+    env:
+      CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_HARDLINK: "true"
+      CI: "false"
+
+    steps:
+      - name: Checkout workflow
+        uses: actions/checkout@v4
+
+      - name: Prepare Configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CONFIG_ENV_FILE="$(sed -n 's/^[[:space:]]*CONFIG_ENV[[:space:]]*=[[:space:]]*//p' config.env | head -n 1)"
+          if [[ -z "$CONFIG_ENV_FILE" || ! -f "$CONFIG_ENV_FILE" ]]; then
+            echo "CONFIG_ENV in config.env is empty or points to a missing file."
+            exit 1
+          fi
+
+          read_config() {
+            local key="$1"
+            sed -n \
+              -e "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*//p" \
+              -e "s/^[[:space:]]*${key}[[:space:]]*:[[:space:]]*//p" \
+              "$CONFIG_ENV_FILE" | head -n 1 | sed -e 's/[[:space:]]*$//' -e 's/^["'\'']//;s/["'\'']$//'
+          }
+
+          for key in \
+            KERNEL_SOURCE KERNEL_SOURCE_BRANCH KERNEL_CONFIG KERNEL_IMAGE_NAME ARCH \
+            ENABLE_KERNELSU KERNELSU_TAG ADD_OVERLAYFS_CONFIG DISABLE_CC_WERROR \
+            ENABLE_CCACHE NEED_DTBO BUILD_BOOT_IMG SOURCE_BOOT_IMAGE ENABLE_LXC \
+            DISABLE_FST ENABLE_NETHUNTER USE_GCC UPLOADNAME
+          do
+            value="$(read_config "$key")"
+            if [[ -n "$value" ]]; then
+              printf '%s=%s\n' "$key" "$value" >> "$GITHUB_ENV"
+            fi
+          done
+
+          # Accept the original DISABLE-LTO key, but expose it as a valid shell variable.
+          DISABLE_LTO_VALUE="$(read_config 'DISABLE-LTO')"
+          if [[ -z "$DISABLE_LTO_VALUE" ]]; then
+            DISABLE_LTO_VALUE="$(read_config 'DISABLE_LTO')"
+          fi
+          echo "DISABLE_LTO=${DISABLE_LTO_VALUE:-false}" >> "$GITHUB_ENV"
+
+          # Preserve the original colon-style command values, e.g. EXTRA_CMDS: LD=ld.lld.
+          EXTRA_CMDS_VALUE="$(read_config 'EXTRA_CMDS')"
+          CUSTOM_CMDS_VALUE="$(read_config 'CUSTOM_CMDS')"
+          echo "EXTRA_CMDS=${EXTRA_CMDS_VALUE}" >> "$GITHUB_ENV"
+          echo "CUSTOM_CMDS=${CUSTOM_CMDS_VALUE}" >> "$GITHUB_ENV"
+
+          # Defaults for optional settings. Values must be read from the config file
+          # in this step; entries written to GITHUB_ENV are only available in later steps.
+          USE_GCC_VALUE="$(read_config 'USE_GCC')"
+          UPLOADNAME_VALUE="$(read_config 'UPLOADNAME')"
+          echo "USE_GCC=${USE_GCC_VALUE:-false}" >> "$GITHUB_ENV"
+          echo "UPLOADNAME=${UPLOADNAME_VALUE:-}" >> "$GITHUB_ENV"
+
+          # Safe defaults for optional feature switches.
+          for key in ENABLE_KERNELSU ADD_OVERLAYFS_CONFIG DISABLE_CC_WERROR             ENABLE_CCACHE NEED_DTBO BUILD_BOOT_IMG ENABLE_LXC             DISABLE_FST ENABLE_NETHUNTER
+          do
+            value="$(read_config "$key")"
+            if [[ -z "$value" ]]; then
+              case "$key" in
+                ENABLE_CCACHE) value="false" ;;
+                *) value="false" ;;
+              esac
+              echo "$key=$value" >> "$GITHUB_ENV"
+            fi
+          done
+
+          echo "Configuration file: $CONFIG_ENV_FILE"
+
+      - name: Set swap to 10G
+        uses: pierotofy/set-swap-space@master
+        with:
+          swap-size-gb: 10
+
+      - name: Setup build kernel environment
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "BUILD_TIME=$(TZ=Asia/Shanghai date '+%Y%m%d%H%M')" >> "$GITHUB_ENV"
+
+          DEVICE_VALUE="$(echo "$KERNEL_CONFIG" | sed 's!vendor/!!;s/_defconfig//;s/_user//;s/-perf//')"
+          echo "DEVICE=$DEVICE_VALUE" >> "$GITHUB_ENV"
+
+          sudo apt-get update
+          sudo apt-get install -y \
+            curl python-is-python3 python3 python3-pip \
+            llvm lld wget vim git ccache \
+            automake flex lzop bison gperf build-essential zip \
+            zlib1g-dev g++-multilib libxml2-utils bzip2 \
+            libbz2-dev libbz2-1.0 libghc-bzlib-dev \
+            squashfs-tools pngcrush schedtool dpkg-dev \
+            liblz4-tool make optipng maven libssl-dev pwgen \
+            libswitch-perl policycoreutils minicom \
+            libxml-sax-base-perl libxml-simple-perl bc \
+            libc6-dev-i386 libncurses-dev \
+            x11proto-core-dev libx11-dev lib32z1-dev \
+            libgl1-mesa-dev xsltproc unzip \
+            device-tree-compiler kmod
+
+          mkdir -p "$GITHUB_WORKSPACE/kernel_workspace"
+
+      - name: Download clang-r487747
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace"
+
+          mkdir -p clang-aosp
+          wget -O clang-r487747.tar.xz \
+            "https://github.com/tomxi1997/build-aosp-clang-for-arm64/releases/download/v14/clang-r487747.tar.xz"
+
+          tar -xf clang-r487747.tar.xz -C clang-aosp
+
+          CLANG_BIN="$(find "$PWD/clang-aosp" -type f -name clang -perm /111 -print -quit | xargs -r dirname)"
+          if [[ -z "$CLANG_BIN" ]]; then
+            echo "clang executable was not found in the downloaded archive."
+            find clang-aosp -maxdepth 4 -type f | head -n 100
+            exit 1
+          fi
+
+          echo "CLANG_BIN=$CLANG_BIN" >> "$GITHUB_ENV"
+          echo "Using Clang from: $CLANG_BIN"
+          "$CLANG_BIN/clang" --version
+
+      - name: Download kernel source
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace"
+          git clone --depth=1 --branch "$KERNEL_SOURCE_BRANCH" \
+            "$KERNEL_SOURCE" android-kernel
+
+      - name: Download source boot image
+        if: env.BUILD_BOOT_IMG == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace"
+
+          wget -O boot-source.img "$SOURCE_BOOT_IMAGE"
+          test -s boot-source.img
+          echo "HAVE_SOURCE_BOOT_IMAGE=true" >> "$GITHUB_ENV"
+
+      - name: Setup KernelSU-Next
+        if: env.ENABLE_KERNELSU == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
+          KSU_REF="${KERNELSU_TAG:-next}"
+          curl -LSs "https://raw.githubusercontent.com/rifsxd/KernelSU-Next/${KSU_REF}/kernel/setup.sh" | bash -s "$KSU_REF"
+
+      - name: Setup Configuration for Kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
+
+          CONFIG_FILE="arch/${ARCH}/configs/${KERNEL_CONFIG}"
+          if [[ ! -f "$CONFIG_FILE" ]]; then
+            echo "Kernel config not found: $CONFIG_FILE"
+            exit 1
+          fi
+
+          {
+            echo "CONFIG_MODULES=y"
+            if [[ "$ENABLE_KERNELSU" == "true" ]]; then
+              echo "CONFIG_KSU=y"
+            fi
+          } >> "$CONFIG_FILE"
+
+          if [[ "$ADD_OVERLAYFS_CONFIG" == "true" ]]; then
+            echo "CONFIG_OVERLAY_FS=y" >> "$CONFIG_FILE"
+          fi
+
+          if [[ "$DISABLE_LTO" == "true" ]]; then
+            sed -i \
+              -e 's/^CONFIG_LTO=y$/CONFIG_LTO=n/' \
+              -e 's/^CONFIG_LTO_CLANG=y$/CONFIG_LTO_CLANG=n/' \
+              -e 's/^CONFIG_THINLTO=y$/CONFIG_THINLTO=n/' \
+              "$CONFIG_FILE"
+            {
+              echo "CONFIG_LTO_NONE=y"
+              echo "# CONFIG_LTO_CLANG_THIN is not set"
+            } >> "$CONFIG_FILE"
+          fi
+
+          if [[ "$DISABLE_CC_WERROR" == "true" ]]; then
+            echo "CONFIG_CC_WERROR=n" >> "$CONFIG_FILE"
+          fi
+
+          if [[ "$DISABLE_FST" == "true" ]]; then
+            sed -i \
+              's/^CONFIG_CC_STACKPROTECTOR_STRONG=y/# CONFIG_CC_STACKPROTECTOR_STRONG is not set/' \
+              "$CONFIG_FILE"
+          fi
+
+      - name: Setup LXC
+        if: env.ENABLE_LXC == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
+
+          rm -rf utils
+          git clone --depth=1 \
+            https://github.com/tomxi1997/lxc-docker-support-for-android.git utils
+
+          grep -qxF 'source "utils/Kconfig"' Kconfig || echo 'source "utils/Kconfig"' >> Kconfig
+
+          CONFIG_FILE="arch/${ARCH}/configs/${KERNEL_CONFIG}"
+          {
+            echo "CONFIG_DOCKER=y"
+            echo "CONFIG_BINFMT_MISC=y"
+          } >> "$CONFIG_FILE"
+
+          sed -i '/CONFIG_ANDROID_PARANOID_NETWORK/d' "$CONFIG_FILE"
+          echo "# CONFIG_ANDROID_PARANOID_NETWORK is not set" >> "$CONFIG_FILE"
+
+          chmod +x utils/runcpatch.sh
+
+          if [[ -f kernel/cgroup/cgroup.c ]]; then
+            sh utils/runcpatch.sh "$PWD/kernel/cgroup/cgroup.c"
+          fi
+
+          if [[ -f kernel/cgroup.c ]]; then
+            sh utils/runcpatch.sh "$PWD/kernel/cgroup.c"
+          fi
+
+          if [[ -f net/netfilter/xt_qtaguid.c && -f utils/xt_qtaguid.patch ]]; then
+            patch -p0 < utils/xt_qtaguid.patch
+          fi
+
+      - name: Setup Kali-Nethunter
+        if: env.ENABLE_NETHUNTER == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
+
+          git clone --depth=1 https://github.com/tomxi1997/kali-nethunter_patches.git
+          patch -p1 < kali-nethunter_patches/add-rtl88xxau-5.6.4.2-drivers.patch
+          patch -p1 < kali-nethunter_patches/add-wifi-injection-4.14.patch
+          patch -p1 < kali-nethunter_patches/fix-ath9k-naming-conflict.patch
+
+          git clone --depth=1 https://github.com/Biohazardousrom/Kali-defconfig-checker.git kali
+          cd kali
+          chmod +x *.sh check-kernel-config
+          ./check-kernel-config \
+            "$GITHUB_WORKSPACE/kernel_workspace/android-kernel/arch/${ARCH}/configs/${KERNEL_CONFIG}" -w
+
+      - name: Setup ccache
+        if: env.ENABLE_CCACHE == 'true'
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: build-kernel-${{ env.DEVICE }}${{ env.UPLOADNAME }}
+          max-size: 2G
+
+      - name: Build kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
+
+          export KBUILD_BUILD_HOST=Github-Action
+          export KBUILD_BUILD_USER="$(echo "${{ github.actor }}" | tr '[:upper:]' '[:lower:]')"
+          export PATH="$CLANG_BIN:$PATH"
+
+          echo "Compiler:"
+          clang --version
+          ld.lld --version
+
+          MAKE_ARGS=(
+            "-j$(nproc --all)"
+            "O=out"
+            "ARCH=${ARCH}"
+            "CROSS_COMPILE=aarch64-linux-android-"
+            "CROSS_COMPILE_ARM32=arm-linux-androideabi-"
+          )
+
+          if [[ -n "${CUSTOM_CMDS:-}" ]]; then
+            read -r -a CUSTOM_ARGS <<< "$CUSTOM_CMDS"
+          else
+            CUSTOM_ARGS=()
+          fi
+
+          if [[ -n "${EXTRA_CMDS:-}" ]]; then
+            read -r -a EXTRA_ARGS <<< "$EXTRA_CMDS"
+          else
+            EXTRA_ARGS=()
+          fi
+
+          if [[ "${USE_GCC:-false}" == "true" ]]; then
+            echo "Building with GCC."
+            GCC_AARCH64="$(find "$GITHUB_WORKSPACE/kernel_workspace/clang-aosp" -type f -name aarch64-linux-android-gcc -perm /111 -print -quit)"
+            GCC_ARM32="$(find "$GITHUB_WORKSPACE/kernel_workspace/clang-aosp" -type f -name arm-linux-androideabi-gcc -perm /111 -print -quit)"
+
+            if [[ -z "$GCC_AARCH64" || -z "$GCC_ARM32" ]]; then
+              echo "USE_GCC=true, but the downloaded toolchain archive does not contain both GCC cross-compilers."
+              exit 1
+            fi
+
+            export PATH="$(dirname "$GCC_AARCH64"):$(dirname "$GCC_ARM32"):$PATH"
+            make "${MAKE_ARGS[@]}" "${EXTRA_ARGS[@]}" \
+              "CROSS_COMPILE=aarch64-linux-android-" \
+              "CROSS_COMPILE_ARM32=arm-linux-androideabi-" \
+              "$KERNEL_CONFIG"
+            make "${MAKE_ARGS[@]}" "${EXTRA_ARGS[@]}" \
+              "CROSS_COMPILE=aarch64-linux-android-" \
+              "CROSS_COMPILE_ARM32=arm-linux-androideabi-"
+          else
+            if [[ "${ENABLE_CCACHE:-false}" == "true" ]]; then
+              echo "Building with Clang + ccache."
+              COMPILER_ARGS=(CC="ccache clang")
+            else
+              echo "Building with Clang."
+              COMPILER_ARGS=(CC=clang)
+            fi
+
+            make "${MAKE_ARGS[@]}" "${COMPILER_ARGS[@]}" \
+              "${CUSTOM_ARGS[@]}" "${EXTRA_ARGS[@]}" \
+              "$KERNEL_CONFIG"
+
+            make "${MAKE_ARGS[@]}" "${COMPILER_ARGS[@]}" \
+              "${CUSTOM_ARGS[@]}" "${EXTRA_ARGS[@]}"
+          fi
+
+      - name: Check kernel output files
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace"
+
+          IMAGE_PATH="android-kernel/out/arch/${ARCH}/boot/${KERNEL_IMAGE_NAME}"
+          if [[ -s "$IMAGE_PATH" ]]; then
+            echo "CHECK_FILE_IS_OK=true" >> "$GITHUB_ENV"
+          else
+            echo "Kernel output image is missing or empty: $IMAGE_PATH"
+            exit 1
+          fi
+
+          if [[ "$NEED_DTBO" == "true" ]]; then
+            if [[ -s android-kernel/out/arch/${ARCH}/boot/dtbo.img ]]; then
+              echo "CHECK_DTBO_IS_OK=true" >> "$GITHUB_ENV"
+            else
+              echo "DTBO image is missing or empty."
+              exit 1
+            fi
+          else
+            echo "CHECK_DTBO_IS_OK=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Make AnyKernel3
+        if: env.CHECK_FILE_IS_OK == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace"
+
+          git clone --depth=1 https://github.com/tomxi1997/AnyKernel3.git AnyKernel3
+          cp "android-kernel/out/arch/${ARCH}/boot/${KERNEL_IMAGE_NAME}" AnyKernel3/
+
+          if [[ "${NEED_DTBO}" == "true" ]]; then
+            cp "android-kernel/out/arch/${ARCH}/boot/dtbo.img" AnyKernel3/
+          fi
+
+          rm -rf AnyKernel3/.git AnyKernel3/.gitignore AnyKernel3/README.md
+
+      - name: Make boot image with magiskboot
+        if: env.HAVE_SOURCE_BOOT_IMAGE == 'true' && env.CHECK_FILE_IS_OK == 'true' && env.BUILD_BOOT_IMG == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace"
+
+          wget -O magisk.tar.xz \
+            https://github.com/tomxi1997/KernelSU-Next-Action/releases/download/v1/magiskboot.tar.xz
+          tar -xf magisk.tar.xz
+
+          chmod +x magiskboot
+          mkdir -p tmp
+          cp magiskboot tmp/
+          cp boot-source.img tmp/boot.img
+
+          cd tmp
+          ./magiskboot unpack boot.img
+          if [[ ! -f kernel ]]; then
+            echo "The source boot image did not unpack to a kernel file."
+            exit 1
+          fi
+
+          rm -f kernel
+          cp "../android-kernel/out/arch/${ARCH}/boot/${KERNEL_IMAGE_NAME}" kernel
+          ./magiskboot repack boot.img
+
+          test -s new-boot.img
+          cp new-boot.img "$GITHUB_WORKSPACE/kernel_workspace/boot.img"
+          echo "MAKE_BOOT_IMAGE_IS_OK=true" >> "$GITHUB_ENV"
+
+      - name: Upload kernel Image
+        if: env.CHECK_FILE_IS_OK == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.KERNEL_IMAGE_NAME }}${{ env.UPLOADNAME }}-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
+          path: kernel_workspace/android-kernel/out/arch/${{ env.ARCH }}/boot/${{ env.KERNEL_IMAGE_NAME }}
+          if-no-files-found: error
+
+      - name: Upload AnyKernel3
+        if: env.CHECK_FILE_IS_OK == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: AnyKernel3${{ env.UPLOADNAME }}-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
+          path: kernel_workspace/AnyKernel3/*
+          if-no-files-found: error
+
+      - name: Upload DTBO image
+        if: env.CHECK_DTBO_IS_OK == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dtbo-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
+          path: kernel_workspace/android-kernel/out/arch/${{ env.ARCH }}/boot/dtbo.img
+          if-no-files-found: error
+
+      - name: Upload boot image
+        if: env.MAKE_BOOT_IMAGE_IS_OK == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot${{ env.UPLOADNAME }}-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
+          path: kernel_workspace/boot.img
+          if-no-files-found: error

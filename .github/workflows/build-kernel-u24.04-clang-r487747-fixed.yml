@@ -60,12 +60,13 @@ jobs:
             fi
           done
 
-          # Accept the original DISABLE-LTO key, but expose it as a valid shell variable.
-          DISABLE_LTO_VALUE="$(read_config 'DISABLE-LTO')"
-          if [[ -z "$DISABLE_LTO_VALUE" ]]; then
-            DISABLE_LTO_VALUE="$(read_config 'DISABLE_LTO')"
+          # DISABLE_LTO is reserved by the kernel Makefile.
+          # Use a separate workflow-only variable to avoid overriding Kbuild.
+          DISABLE_LTO_BUILD_VALUE="$(read_config 'DISABLE-LTO')"
+          if [[ -z "$DISABLE_LTO_BUILD_VALUE" ]]; then
+            DISABLE_LTO_BUILD_VALUE="$(read_config 'DISABLE_LTO_BUILD')"
           fi
-          echo "DISABLE_LTO=${DISABLE_LTO_VALUE:-false}" >> "$GITHUB_ENV"
+          echo "DISABLE_LTO_BUILD=${DISABLE_LTO_BUILD_VALUE:-false}" >> "$GITHUB_ENV"
 
           # Preserve the original colon-style command values, e.g. EXTRA_CMDS: LD=ld.lld.
           EXTRA_CMDS_VALUE="$(read_config 'EXTRA_CMDS')"
@@ -286,7 +287,7 @@ jobs:
             echo "CONFIG_OVERLAY_FS=y" >> "$CONFIG_FILE"
           fi
 
-          if [[ "$DISABLE_LTO" == "true" ]]; then
+          if [[ "$DISABLE_LTO_BUILD" == "true" ]]; then
             sed -i \
               -e 's/^CONFIG_LTO=y$/CONFIG_LTO=n/' \
               -e 's/^CONFIG_LTO_CLANG=y$/CONFIG_LTO_CLANG=n/' \

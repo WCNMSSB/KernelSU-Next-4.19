@@ -428,7 +428,7 @@ jobs:
           fi
 
           make "${MAKE_ARGS[@]}" "${COMPILER_ARGS[@]}" \
-            "${CUSTOM_ARGS[@]}" "${EXTRA_ARGS[@]}" \\
+            "${CUSTOM_ARGS[@]}" "${EXTRA_ARGS[@]}" \
             "${KERNEL_CONFIG_TARGET:-$KERNEL_CONFIG}"
 
           make "${MAKE_ARGS[@]}" "${COMPILER_ARGS[@]}" \

@@ -221,6 +221,28 @@ jobs:
             exit 1
           fi
 
+          # The VDSO note.S declares .note.Linux with alloc flags ("a").
+          # BUILD_SALT used ELFNOTE(...), whose default flags are empty,
+          # causing LLVM IAS to reject the second declaration of that section.
+          python3 - <<'PY_PATCH'
+          from pathlib import Path
+          p = Path("include/linux/build-salt.h")
+          s = p.read_text()
+          slash = chr(92)
+          old = "#define BUILD_SALT " + slash + "\n" + "       ELFNOTE(Linux, LINUX_ELFNOTE_BUILD_SALT, .asciz CONFIG_BUILD_SALT)"
+          new = (
+              "#define BUILD_SALT " + slash + "\n"
+              "       ELFNOTE_START(Linux, LINUX_ELFNOTE_BUILD_SALT, \"a\") " + slash + "\n"
+              "       .asciz CONFIG_BUILD_SALT " + slash + "\n"
+              "       ELFNOTE_END"
+          )
+          if old not in s:
+              raise SystemExit("Expected BUILD_SALT definition not found; refusing to patch.")
+          p.write_text(s.replace(old, new, 1))
+          PY_PATCH
+
+          grep -n -A4 '^#define BUILD_SALT' include/linux/build-salt.h
+
       - name: Download source boot image
         if: env.BUILD_BOOT_IMG == 'true'
         shell: bash

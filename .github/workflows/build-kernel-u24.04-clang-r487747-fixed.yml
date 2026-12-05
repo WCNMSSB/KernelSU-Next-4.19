@@ -400,12 +400,14 @@ jobs:
           fi
 
           MAKE_ARGS=(
-            "-j$(nproc --all)"
-            "O=out"
-            "ARCH=${ARCH}"
-            "CROSS_COMPILE=aarch64-linux-gnu-"
-            "CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
-          )
+          "-j$(nproc --all)"
+          "O=out"
+          "ARCH=${ARCH}"
+          "CROSS_COMPILE=aarch64-linux-gnu-"
+          "CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
+          "HOSTCFLAGS=-fcommon"
+          "HOSTCXXFLAGS=-fcommon"
+         )
 
           if [[ -n "${CUSTOM_CMDS:-}" ]]; then
             read -r -a CUSTOM_ARGS <<< "$CUSTOM_CMDS"
@@ -428,11 +430,11 @@ jobs:
           fi
 
           make "${MAKE_ARGS[@]}" "${COMPILER_ARGS[@]}" \
-            "${CUSTOM_ARGS[@]}" "${EXTRA_ARGS[@]}" \
-            "${KERNEL_CONFIG_TARGET:-$KERNEL_CONFIG}"
+          "${CUSTOM_ARGS[@]}" "${EXTRA_ARGS[@]}" \
+          V=1 "${KERNEL_CONFIG_TARGET:-$KERNEL_CONFIG}"
 
           make "${MAKE_ARGS[@]}" "${COMPILER_ARGS[@]}" \
-            "${CUSTOM_ARGS[@]}" "${EXTRA_ARGS[@]}"
+          "${CUSTOM_ARGS[@]}" "${EXTRA_ARGS[@]}" V=1
 
       - name: Check kernel output files
         shell: bash

@@ -367,11 +367,11 @@ jobs:
           ./check-kernel-config \
             "$GITHUB_WORKSPACE/kernel_workspace/android-kernel/arch/${ARCH}/configs/${KERNEL_CONFIG_TARGET:-$KERNEL_CONFIG}" -w
 
-      - name: Setup ccache
-        if: env.ENABLE_CCACHE == 'true'
+            - name: Setup ccache
+        if: ${{ env.ENABLE_CCACHE == 'true' }}
         uses: hendrikmuhs/ccache-action@v1.2
         with:
-          key: build-kernel-${{ env.DEVICE }}${{ env.UPLOADNAME }}
+          key: build-kernel-${{ env.DEVICE }}-${{ env.UPLOADNAME }}
           max-size: 2G
 
       - name: Build kernel

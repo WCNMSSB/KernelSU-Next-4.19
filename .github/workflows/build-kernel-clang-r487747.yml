@@ -105,7 +105,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             curl python-is-python3 python3 python3-pip \
-            llvm lld wget vim git ccache \
+            llvm lld clang wget vim git ccache \
             automake flex lzop bison gperf build-essential zip \
             zlib1g-dev g++-multilib libxml2-utils bzip2 \
             libbz2-dev libbz2-1.0 libghc-bzlib-dev \
@@ -120,7 +120,7 @@ jobs:
 
           mkdir -p "$GITHUB_WORKSPACE/kernel_workspace"
 
-      - name: Download clang-r487747
+      - name: Download and validate clang-r487747
         shell: bash
         run: |
           set -euo pipefail
@@ -132,35 +132,64 @@ jobs:
 
           tar -xf clang-r487747.tar.xz -C clang-aosp
 
-          # This release ships the compiler as clang-17 rather than clang.
           CLANG_BIN="$PWD/clang-aosp/clang-r487747/bin"
+          ARCHIVE_CLANG="$CLANG_BIN/clang-17"
 
-          if [[ ! -x "$CLANG_BIN/clang-17" ]]; then
-            echo "clang-17 was not found at the expected path: $CLANG_BIN"
-            echo "Available compiler candidates:"
-            find "$PWD/clang-aosp" -type f -name 'clang*' -print | sed -n '1,80p'
-            exit 1
+          echo "=== Runner architecture ==="
+          uname -m
+          echo "=== Downloaded compiler file ==="
+          if [[ -e "$ARCHIVE_CLANG" ]]; then
+            file "$ARCHIVE_CLANG" || true
+            readelf -h "$ARCHIVE_CLANG" 2>/dev/null || true
+          else
+            echo "Expected compiler not found: $ARCHIVE_CLANG"
           fi
 
-          # Provide the conventional executable name expected by kernel build scripts.
-          if [[ ! -e "$CLANG_BIN/clang" ]]; then
-            ln -s clang-17 "$CLANG_BIN/clang"
+          # The archive's clang-17 may target a different host architecture.
+          # Validate by executing it, not merely by checking its permissions.
+          USE_ARCHIVE_CLANG=false
+          if [[ -x "$ARCHIVE_CLANG" ]] && "$ARCHIVE_CLANG" --version >/tmp/archive-clang-version.txt 2>/tmp/archive-clang-error.txt; then
+            USE_ARCHIVE_CLANG=true
+          else
+            echo "::warning::The downloaded clang-17 cannot run on this GitHub Actions runner."
+            cat /tmp/archive-clang-error.txt 2>/dev/null || true
           fi
 
-          # The archive may provide lld under the generic name only.
-          if [[ ! -e "$CLANG_BIN/ld.lld" && -x "$CLANG_BIN/lld" ]]; then
-            ln -s lld "$CLANG_BIN/ld.lld"
-          fi
+          if [[ "$USE_ARCHIVE_CLANG" == "true" ]]; then
+            if [[ ! -e "$CLANG_BIN/clang" ]]; then
+              ln -s clang-17 "$CLANG_BIN/clang"
+            fi
 
-          if [[ ! -x "$CLANG_BIN/clang" ]]; then
-            echo "Clang executable is not runnable."
-            exit 1
-          fi
+            if [[ ! -e "$CLANG_BIN/ld.lld" && -x "$CLANG_BIN/lld" ]]; then
+              ln -s lld "$CLANG_BIN/ld.lld"
+            fi
 
-          echo "CLANG_BIN=$CLANG_BIN" >> "$GITHUB_ENV"
-          echo "Using Clang from: $CLANG_BIN"
-          "$CLANG_BIN/clang" --version
-          "$CLANG_BIN/ld.lld" --version
+            if [[ ! -x "$CLANG_BIN/ld.lld" ]]; then
+              echo "The downloaded toolchain does not contain a runnable LLD linker."
+              exit 1
+            fi
+
+            echo "CLANG_BIN=$CLANG_BIN" >> "$GITHUB_ENV"
+            echo "Using downloaded clang-r487747."
+            "$CLANG_BIN/clang" --version
+            "$CLANG_BIN/ld.lld" --version
+          else
+            # Keep the workflow buildable when the supplied archive contains
+            # a host-incompatible executable. Ubuntu 24.04 provides a native
+            # compiler and linker through the packages installed above.
+            SYSTEM_CLANG="$(command -v clang)"
+            SYSTEM_LLD="$(command -v ld.lld)"
+
+            if [[ -z "$SYSTEM_CLANG" || -z "$SYSTEM_LLD" ]]; then
+              echo "No runnable native Clang/LLD toolchain is available."
+              exit 1
+            fi
+
+            echo "CLANG_BIN=$(dirname "$SYSTEM_CLANG")" >> "$GITHUB_ENV"
+            echo "::warning::Falling back to the Ubuntu runner's native Clang; this is not clang-r487747."
+            "$SYSTEM_CLANG" --version
+            "$SYSTEM_LLD" --version
+          fi
 
       - name: Download kernel source
         shell: bash

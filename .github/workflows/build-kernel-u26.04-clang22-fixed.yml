@@ -409,6 +409,24 @@ jobs:
                   "No unused transport declaration found; "
                   "source may already be patched."
               )
+          # ProductConfig.h is optional in this build environment.
+          # cmdline.c already provides safe defaults for both FEAT_* macros.
+          cmdline_path = Path("fs/proc/cmdline.c")
+          cmdline = cmdline_path.read_text()
+
+          old_include = "#include <config/ProductConfig.h>"
+          new_include = (
+              "#if __has_include(<config/ProductConfig.h>)\n"
+              "#include <config/ProductConfig.h>\n"
+              "#endif"
+          )
+
+          if old_include not in cmdline:
+              raise SystemExit(
+                  "Expected ProductConfig.h include in fs/proc/cmdline.c not found."
+              )
+
+          cmdline_path.write_text(cmdline.replace(old_include, new_include, 1))
           PY_COMPAT
 
           grep -n -A5 -B2 'movz.*x7, #1' arch/arm64/crypto/aes-modes.S

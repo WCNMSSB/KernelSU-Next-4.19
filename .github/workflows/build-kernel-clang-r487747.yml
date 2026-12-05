@@ -47,6 +47,15 @@ jobs:
             DISABLE_FST ENABLE_NETHUNTER USE_GCC UPLOADNAME
           do
             value="$(read_config "$key")"
+
+            # This source tree stores the Snapdragon 865 / kona defconfig
+            # under arch/arm64/configs/vendor/, not at the configs root.
+            # Normalize the short config name to its actual Kbuild target.
+            if [[ "$key" == "KERNEL_CONFIG" && "$value" == "kona_defconfig" ]]; then
+              value="vendor/kona_defconfig"
+              echo "Using Qualcomm vendor defconfig: $value"
+            fi
+
             if [[ -n "$value" ]]; then
               printf '%s=%s\n' "$key" "$value" >> "$GITHUB_ENV"
             fi
@@ -225,11 +234,45 @@ jobs:
           set -euo pipefail
           cd "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
 
-          CONFIG_FILE="arch/${ARCH}/configs/${KERNEL_CONFIG}"
+          CONFIGS_DIR="arch/${ARCH}/configs"
+          CONFIG_FILE="${CONFIGS_DIR}/${KERNEL_CONFIG}"
+
+          # Some kernel trees place device defconfigs in subdirectories.
+          # Resolve the exact filename instead of assuming it is at configs/.
           if [[ ! -f "$CONFIG_FILE" ]]; then
-            echo "Kernel config not found: $CONFIG_FILE"
-            exit 1
+            # Qualcomm vendor defconfigs are commonly stored in configs/vendor/.
+            VENDOR_CONFIG="${CONFIGS_DIR}/vendor/$(basename "$KERNEL_CONFIG")"
+            if [[ -f "$VENDOR_CONFIG" ]]; then
+              CONFIG_FILE="$VENDOR_CONFIG"
+              echo "Found Qualcomm vendor defconfig at: $CONFIG_FILE"
+            fi
           fi
+
+          if [[ ! -f "$CONFIG_FILE" ]]; then
+            mapfile -t CONFIG_MATCHES < <(
+              find "$CONFIGS_DIR" -type f -name "$(basename "$KERNEL_CONFIG")" -print 2>/dev/null | sort
+            )
+
+            if [[ "${#CONFIG_MATCHES[@]}" -eq 1 ]]; then
+              CONFIG_FILE="${CONFIG_MATCHES[0]}"
+              echo "Found defconfig at: $CONFIG_FILE"
+            elif [[ "${#CONFIG_MATCHES[@]}" -gt 1 ]]; then
+              echo "Multiple defconfigs named $(basename "$KERNEL_CONFIG") were found:"
+              printf '  %s\n' "${CONFIG_MATCHES[@]}"
+              echo "Please set KERNEL_CONFIG to the intended relative path under $CONFIGS_DIR."
+              exit 1
+            else
+              echo "Kernel config not found: $CONFIG_FILE"
+              echo "Available matching defconfigs:"
+              find "$CONFIGS_DIR" -type f \( -iname '*kona*' -o -iname '*defconfig*' \) -print 2>/dev/null | sort | sed -n '1,100p' 
+              exit 1
+            fi
+          fi
+
+          # Kbuild expects the path relative to arch/<ARCH>/configs for
+          # nested defconfigs, e.g. vendor/kona_defconfig.
+          CONFIG_TARGET="${CONFIG_FILE#${CONFIGS_DIR}/}"
+          echo "KERNEL_CONFIG_TARGET=$CONFIG_TARGET" >> "$GITHUB_ENV"
 
           {
             echo "CONFIG_MODULES=y"
@@ -277,7 +320,11 @@ jobs:
 
           grep -qxF 'source "utils/Kconfig"' Kconfig || echo 'source "utils/Kconfig"' >> Kconfig
 
-          CONFIG_FILE="arch/${ARCH}/configs/${KERNEL_CONFIG}"
+          CONFIG_FILE="arch/${ARCH}/configs/${KERNEL_CONFIG_TARGET:-$KERNEL_CONFIG}"
+          if [[ ! -f "$CONFIG_FILE" ]]; then
+            echo "Resolved kernel config not found for LXC setup: $CONFIG_FILE"
+            exit 1
+          fi
           {
             echo "CONFIG_DOCKER=y"
             echo "CONFIG_BINFMT_MISC=y"
@@ -316,7 +363,7 @@ jobs:
           cd kali
           chmod +x *.sh check-kernel-config
           ./check-kernel-config \
-            "$GITHUB_WORKSPACE/kernel_workspace/android-kernel/arch/${ARCH}/configs/${KERNEL_CONFIG}" -w
+            "$GITHUB_WORKSPACE/kernel_workspace/android-kernel/arch/${ARCH}/configs/${KERNEL_CONFIG_TARGET:-$KERNEL_CONFIG}" -w
 
       - name: Setup ccache
         if: env.ENABLE_CCACHE == 'true'
@@ -373,7 +420,7 @@ jobs:
             make "${MAKE_ARGS[@]}" "${EXTRA_ARGS[@]}" \
               "CROSS_COMPILE=aarch64-linux-android-" \
               "CROSS_COMPILE_ARM32=arm-linux-androideabi-" \
-              "$KERNEL_CONFIG"
+              "${KERNEL_CONFIG_TARGET:-$KERNEL_CONFIG}"
             make "${MAKE_ARGS[@]}" "${EXTRA_ARGS[@]}" \
               "CROSS_COMPILE=aarch64-linux-android-" \
               "CROSS_COMPILE_ARM32=arm-linux-androideabi-"
@@ -388,7 +435,7 @@ jobs:
 
             make "${MAKE_ARGS[@]}" "${COMPILER_ARGS[@]}" \
               "${CUSTOM_ARGS[@]}" "${EXTRA_ARGS[@]}" \
-              "$KERNEL_CONFIG"
+              "${KERNEL_CONFIG_TARGET:-$KERNEL_CONFIG}"
 
             make "${MAKE_ARGS[@]}" "${COMPILER_ARGS[@]}" \
               "${CUSTOM_ARGS[@]}" "${EXTRA_ARGS[@]}"

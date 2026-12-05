@@ -338,6 +338,32 @@ jobs:
           if old_timestamp_sig not in fts_time:
               raise SystemExit("Expected timestamp declaration not found in ftsTime.c; refusing to patch.")
           fts_time_path.write_text(fts_time.replace(old_timestamp_sig, new_timestamp_sig, 1))
+
+          # The session handler retained an unused transport local after its
+          # direct transport access was removed. The assignment has no side
+          # effects; remove both declaration and assignment to satisfy Clang's
+          # -Wunused-but-set-variable without changing message handling.
+          session_path = Path("drivers/vservices/session.c")
+          session_src = session_path.read_text()
+          old_transport_local = (
+              "int vs_session_handle_message(struct vs_session_device *session,\n"
+              "\t\tstruct vs_mbuf *mbuf, vs_service_id_t service_id)\n"
+              "{\n"
+              "\tstruct vs_service_device *service;\n"
+              "\tstruct vs_transport *transport;\n"
+              "\tunsigned long flags;\n"
+              "\ttransport = session->transport;\n"
+          )
+          new_transport_local = (
+              "int vs_session_handle_message(struct vs_session_device *session,\n"
+              "\t\tstruct vs_mbuf *mbuf, vs_service_id_t service_id)\n"
+              "{\n"
+              "\tstruct vs_service_device *service;\n"
+              "\tunsigned long flags;\n"
+          )
+          if old_transport_local not in session_src:
+              raise SystemExit("Expected unused transport local in vs_session_handle_message not found; refusing to patch.")
+          session_path.write_text(session_src.replace(old_transport_local, new_transport_local, 1))
           PY_COMPAT
 
           grep -n -A5 -B2 'movz.*x7, #1' arch/arm64/crypto/aes-modes.S

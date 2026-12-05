@@ -311,6 +311,7 @@ jobs:
           fts_replacements = {
               "struct device *getDev()": "struct device *getDev(void)",
               "struct i2c_client *getClient()": "struct i2c_client *getClient(void)",
+              "char *timestamp()": "char *timestamp(void)",
           }
           for old_sig, new_sig in fts_replacements.items():
               if old_sig not in fts_io:
@@ -323,6 +324,7 @@ jobs:
           grep -n 'smt_sysopt_init(void)' kernel/cgroup/smart_sysopt.c
           grep -n 'sum_storage_swap_out(void)' fs/proc/task_mmu.c
           grep -n -A3 -B1 '__has_include(<config/ProductConfig.h>)' security/selinux/avc.c
+          grep -n 'timestamp(void)' drivers/input/touchscreen/st/fts_lib/ftsTime.c
 
       - name: Download source boot image
         if: env.BUILD_BOOT_IMG == 'true'

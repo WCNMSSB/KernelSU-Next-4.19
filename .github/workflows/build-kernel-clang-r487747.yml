@@ -1,4 +1,4 @@
-name: Build kernel by clang-r487747（new）
+name: Build kernel by clang-r487747
 
 on:
   watch:
@@ -132,16 +132,35 @@ jobs:
 
           tar -xf clang-r487747.tar.xz -C clang-aosp
 
-          CLANG_BIN="$(find "$PWD/clang-aosp" -type f -name clang -perm /111 -print -quit | xargs -r dirname)"
-          if [[ -z "$CLANG_BIN" ]]; then
-            echo "clang executable was not found in the downloaded archive."
-            find clang-aosp -maxdepth 4 -type f | head -n 100
+          # This release ships the compiler as clang-17 rather than clang.
+          CLANG_BIN="$PWD/clang-aosp/clang-r487747/bin"
+
+          if [[ ! -x "$CLANG_BIN/clang-17" ]]; then
+            echo "clang-17 was not found at the expected path: $CLANG_BIN"
+            echo "Available compiler candidates:"
+            find "$PWD/clang-aosp" -type f -name 'clang*' -print | sed -n '1,80p'
+            exit 1
+          fi
+
+          # Provide the conventional executable name expected by kernel build scripts.
+          if [[ ! -e "$CLANG_BIN/clang" ]]; then
+            ln -s clang-17 "$CLANG_BIN/clang"
+          fi
+
+          # The archive may provide lld under the generic name only.
+          if [[ ! -e "$CLANG_BIN/ld.lld" && -x "$CLANG_BIN/lld" ]]; then
+            ln -s lld "$CLANG_BIN/ld.lld"
+          fi
+
+          if [[ ! -x "$CLANG_BIN/clang" ]]; then
+            echo "Clang executable is not runnable."
             exit 1
           fi
 
           echo "CLANG_BIN=$CLANG_BIN" >> "$GITHUB_ENV"
           echo "Using Clang from: $CLANG_BIN"
           "$CLANG_BIN/clang" --version
+          "$CLANG_BIN/ld.lld" --version
 
       - name: Download kernel source
         shell: bash

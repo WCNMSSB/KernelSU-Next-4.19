@@ -76,9 +76,10 @@ jobs:
 
           # Defaults for optional settings. Values must be read from the config file
           # in this step; entries written to GITHUB_ENV are only available in later steps.
-          USE_GCC_VALUE="$(read_config 'USE_GCC')"
+          # This workflow intentionally builds with Clang, even if config.env
+          # still contains USE_GCC=true from an older GCC-based workflow.
+          echo "USE_GCC=false" >> "$GITHUB_ENV"
           UPLOADNAME_VALUE="$(read_config 'UPLOADNAME')"
-          echo "USE_GCC=${USE_GCC_VALUE:-false}" >> "$GITHUB_ENV"
           echo "UPLOADNAME=${UPLOADNAME_VALUE:-}" >> "$GITHUB_ENV"
 
           # Safe defaults for optional feature switches.
@@ -125,7 +126,8 @@ jobs:
             libc6-dev-i386 libncurses-dev \
             x11proto-core-dev libx11-dev lib32z1-dev \
             libgl1-mesa-dev xsltproc unzip \
-            device-tree-compiler kmod
+            device-tree-compiler kmod \
+            binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi
 
           mkdir -p "$GITHUB_WORKSPACE/kernel_workspace"
 
@@ -386,12 +388,23 @@ jobs:
           clang --version
           ld.lld --version
 
+          # Use Clang for compilation, with GNU cross-binutils for the
+          # AArch64 and ARM32 targets. These prefixes match Ubuntu 24.04 packages.
+          if ! command -v aarch64-linux-gnu-ld >/dev/null 2>&1; then
+            echo "Missing AArch64 cross-binutils (aarch64-linux-gnu-ld)."
+            exit 1
+          fi
+          if ! command -v arm-linux-gnueabi-ld >/dev/null 2>&1; then
+            echo "Missing ARM32 cross-binutils (arm-linux-gnueabi-ld)."
+            exit 1
+          fi
+
           MAKE_ARGS=(
             "-j$(nproc --all)"
             "O=out"
             "ARCH=${ARCH}"
-            "CROSS_COMPILE=aarch64-linux-android-"
-            "CROSS_COMPILE_ARM32=arm-linux-androideabi-"
+            "CROSS_COMPILE=aarch64-linux-gnu-"
+            "CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
           )
 
           if [[ -n "${CUSTOM_CMDS:-}" ]]; then
@@ -406,40 +419,20 @@ jobs:
             EXTRA_ARGS=()
           fi
 
-          if [[ "${USE_GCC:-false}" == "true" ]]; then
-            echo "Building with GCC."
-            GCC_AARCH64="$(find "$GITHUB_WORKSPACE/kernel_workspace/clang-aosp" -type f -name aarch64-linux-android-gcc -perm /111 -print -quit)"
-            GCC_ARM32="$(find "$GITHUB_WORKSPACE/kernel_workspace/clang-aosp" -type f -name arm-linux-androideabi-gcc -perm /111 -print -quit)"
-
-            if [[ -z "$GCC_AARCH64" || -z "$GCC_ARM32" ]]; then
-              echo "USE_GCC=true, but the downloaded toolchain archive does not contain both GCC cross-compilers."
-              exit 1
-            fi
-
-            export PATH="$(dirname "$GCC_AARCH64"):$(dirname "$GCC_ARM32"):$PATH"
-            make "${MAKE_ARGS[@]}" "${EXTRA_ARGS[@]}" \
-              "CROSS_COMPILE=aarch64-linux-android-" \
-              "CROSS_COMPILE_ARM32=arm-linux-androideabi-" \
-              "${KERNEL_CONFIG_TARGET:-$KERNEL_CONFIG}"
-            make "${MAKE_ARGS[@]}" "${EXTRA_ARGS[@]}" \
-              "CROSS_COMPILE=aarch64-linux-android-" \
-              "CROSS_COMPILE_ARM32=arm-linux-androideabi-"
+          if [[ "${ENABLE_CCACHE:-false}" == "true" ]]; then
+            echo "Building with Clang + ccache."
+            COMPILER_ARGS=(CC="ccache clang")
           else
-            if [[ "${ENABLE_CCACHE:-false}" == "true" ]]; then
-              echo "Building with Clang + ccache."
-              COMPILER_ARGS=(CC="ccache clang")
-            else
-              echo "Building with Clang."
-              COMPILER_ARGS=(CC=clang)
-            fi
-
-            make "${MAKE_ARGS[@]}" "${COMPILER_ARGS[@]}" \
-              "${CUSTOM_ARGS[@]}" "${EXTRA_ARGS[@]}" \
-              "${KERNEL_CONFIG_TARGET:-$KERNEL_CONFIG}"
-
-            make "${MAKE_ARGS[@]}" "${COMPILER_ARGS[@]}" \
-              "${CUSTOM_ARGS[@]}" "${EXTRA_ARGS[@]}"
+            echo "Building with Clang."
+            COMPILER_ARGS=(CC=clang)
           fi
+
+          make "${MAKE_ARGS[@]}" "${COMPILER_ARGS[@]}" \\
+            "${CUSTOM_ARGS[@]}" "${EXTRA_ARGS[@]}" \\
+            "${KERNEL_CONFIG_TARGET:-$KERNEL_CONFIG}"
+
+          make "${MAKE_ARGS[@]}" "${COMPILER_ARGS[@]}" \\
+            "${CUSTOM_ARGS[@]}" "${EXTRA_ARGS[@]}"
 
       - name: Check kernel output files
         shell: bash

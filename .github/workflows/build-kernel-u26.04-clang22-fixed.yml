@@ -318,6 +318,18 @@ jobs:
               fts_io = fts_io.replace(old_sig, new_sig, 1)
           fts_io_path.write_text(fts_io)
 
+          # The PICO-added full-duplex helper returns spidev_sync()'s byte
+          # count/status, but its legacy definition omitted the return type.
+          # Keep external linkage and use ssize_t, matching the neighboring
+          # spidev_sync/read/write helpers.
+          spidev_path = Path("drivers/spi/spidev.c")
+          spidev = spidev_path.read_text()
+          old_spidev_sig = "\nspidev_sync_read_write(struct spidev_data *spidev, size_t len)"
+          new_spidev_sig = "\nssize_t\nspidev_sync_read_write(struct spidev_data *spidev, size_t len)"
+          if old_spidev_sig not in spidev:
+              raise SystemExit("Expected spidev_sync_read_write declaration not found; refusing to patch.")
+          spidev_path.write_text(spidev.replace(old_spidev_sig, new_spidev_sig, 1))
+
           # timestamp() is implemented in ftsTime.c, not ftsIO.c.
           fts_time_path = Path("drivers/input/touchscreen/st/fts_lib/ftsTime.c")
           fts_time = fts_time_path.read_text()
@@ -333,6 +345,7 @@ jobs:
           grep -n 'sum_storage_swap_out(void)' fs/proc/task_mmu.c
           grep -n -A3 -B1 '__has_include(<config/ProductConfig.h>)' security/selinux/avc.c
           grep -n 'timestamp(void)' drivers/input/touchscreen/st/fts_lib/ftsTime.c
+          grep -n -A1 'spidev_sync_read_write' drivers/spi/spidev.c
 
       - name: Download source boot image
         if: env.BUILD_BOOT_IMG == 'true'

@@ -210,6 +210,17 @@ jobs:
           git clone --depth=1 --branch "$KERNEL_SOURCE_BRANCH" \
             "$KERNEL_SOURCE" android-kernel
 
+          # Use Clang's integrated assembler instead of the host /usr/bin/as.
+          # The kernel tree forces -no-integrated-as in these two Makefiles.
+          cd "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
+          sed -i '/^[[:space:]]*CLANG_FLAGS[[:space:]]*+=[[:space:]]*-no-integrated-as[[:space:]]*$/d' Makefile
+          sed -i 's/-no-integrated-as[[:space:]]*//' arch/arm64/kernel/vdso32/Makefile
+
+          if grep -n -- '-no-integrated-as' Makefile arch/arm64/kernel/vdso32/Makefile; then
+            echo "Failed to remove forced external assembler flags."
+            exit 1
+          fi
+
       - name: Download source boot image
         if: env.BUILD_BOOT_IMG == 'true'
         shell: bash

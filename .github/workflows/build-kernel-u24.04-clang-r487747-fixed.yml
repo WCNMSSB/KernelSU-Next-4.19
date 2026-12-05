@@ -1,5 +1,4 @@
 name: Build kernel by clang-r487747
-
 on:
   watch:
     types: [started]

@@ -302,6 +302,21 @@ jobs:
           if old_swap_sig not in task_mmu:
               raise SystemExit("Expected sum_storage_swap_out declaration not found; refusing to patch.")
           task_mmu_path.write_text(task_mmu.replace(old_swap_sig, new_swap_sig, 1))
+
+          # The FTS touchscreen header already declares getDev/getClient with
+          # void prototypes. Match the implementations to those declarations
+          # to satisfy Clang's -Wstrict-prototypes check.
+          fts_io_path = Path("drivers/input/touchscreen/st/fts_lib/ftsIO.c")
+          fts_io = fts_io_path.read_text()
+          fts_replacements = {
+              "struct device *getDev()": "struct device *getDev(void)",
+              "struct i2c_client *getClient()": "struct i2c_client *getClient(void)",
+          }
+          for old_sig, new_sig in fts_replacements.items():
+              if old_sig not in fts_io:
+                  raise SystemExit(f"Expected FTS function declaration not found: {old_sig}")
+              fts_io = fts_io.replace(old_sig, new_sig, 1)
+          fts_io_path.write_text(fts_io)
           PY_COMPAT
 
           grep -n -A5 -B2 'movz.*x7, #1' arch/arm64/crypto/aes-modes.S

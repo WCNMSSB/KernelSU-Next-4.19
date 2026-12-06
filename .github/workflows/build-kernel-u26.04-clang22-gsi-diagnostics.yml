@@ -796,10 +796,19 @@ jobs:
           # Capture the exact preprocessed stream consumed by genksyms.
           # The ordinary gsi.i target above does not define __GENKSYMS__,
           # so it cannot prove what genksyms actually parsed.
-          GENKSYMS_BIN="scripts/genksyms/genksyms"
-          if [[ -x "$GENKSYMS_BIN" ]]; then
+          # With O=out, Kbuild places host tools in the object tree.
+          GENKSYMS_BIN=""
+          for candidate in out/scripts/genksyms/genksyms scripts/genksyms/genksyms; do
+            if [[ -x "$candidate" ]]; then
+              GENKSYMS_BIN="$candidate"
+              break
+            fi
+          done
+
+          if [[ -n "$GENKSYMS_BIN" ]]; then
             cp -f "$GENKSYMS_BIN" out/gsi-genksyms-extra/genksyms.real
-            printf '%s\\n' \
+            # Use a single backslash so printf emits real newline characters.
+            printf '%s\n' \
               '#!/bin/sh' \
               ': "${GSI_GENKSYMS_CAPTURE:?GSI_GENKSYMS_CAPTURE is not set}"' \
               ': "${GSI_GENKSYMS_REAL:?GSI_GENKSYMS_REAL is not set}"' \
@@ -826,8 +835,13 @@ jobs:
             # Restore the original host tool before any later workflow steps.
             cp -f out/gsi-genksyms-extra/genksyms.real "$GENKSYMS_BIN"
             chmod +x "$GENKSYMS_BIN"
+            if [[ -s out/gsi-genksyms-extra/gsi-genksyms-input.i ]]; then
+              echo "Captured exact genksyms input: $(wc -c < out/gsi-genksyms-extra/gsi-genksyms-input.i) bytes"
+            else
+              echo "WARNING: genksyms ran without producing a captured input file."
+            fi
           else
-            echo "scripts/genksyms/genksyms is unavailable; exact input capture skipped." \
+            echo "No executable genksyms found in the object tree or source tree; exact input capture skipped." \
               | tee -a out/gsi-genksyms-extra/gsi-preprocess.log
           fi
 

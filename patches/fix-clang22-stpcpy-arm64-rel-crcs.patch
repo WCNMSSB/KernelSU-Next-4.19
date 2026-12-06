@@ -1,0 +1,21 @@
+--- a/drivers/tty/tty_io.c
++++ b/drivers/tty/tty_io.c
+@@ -1134,7 +1134,7 @@
+ static ssize_t tty_line_name(struct tty_driver *driver, int index, char *p)
+ {
+ 	if (driver->flags & TTY_DRIVER_UNNUMBERED_NODE)
+-		return sprintf(p, "%s", driver->name);
++		return strlcpy(p, driver->name, strlen(driver->name) + 1);
+ 	else
+ 		return sprintf(p, "%s%d", driver->name,
+ 			       index + driver->name_base);
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -1360,6 +1360,7 @@
+ config RELOCATABLE
+ 	bool
+ 	select ARCH_HAS_RELR
++	select MODULE_REL_CRCS if MODVERSIONS
+ 	help
+ 	  This builds the kernel as a Position Independent Executable (PIE),
+ 	  which retains all relocation metadata required to relocate the

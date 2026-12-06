@@ -705,6 +705,15 @@ jobs:
           "${CUSTOM_ARGS[@]}" "${EXTRA_ARGS[@]}" \
           V=1 "${KERNEL_CONFIG_TARGET:-$KERNEL_CONFIG}"
 
+          if grep -qx 'CONFIG_MODVERSIONS=y' out/.config && \
+             grep -qx 'CONFIG_RELOCATABLE=y' out/.config; then
+            if ! grep -qx 'CONFIG_MODULE_REL_CRCS=y' out/.config; then
+              echo "::error::CONFIG_MODULE_REL_CRCS was not selected for this relocatable ARM64 MODVERSIONS build."
+              exit 1
+            fi
+            echo "Verified: CONFIG_MODULE_REL_CRCS=y"
+          fi
+
           make "${MAKE_ARGS[@]}" "${COMPILER_ARGS[@]}" \
           "${CUSTOM_ARGS[@]}" "${EXTRA_ARGS[@]}" V=1
 

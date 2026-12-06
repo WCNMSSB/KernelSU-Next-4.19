@@ -738,6 +738,74 @@ jobs:
           "${CUSTOM_ARGS[@]}" "${EXTRA_ARGS[@]}" \
           KBUILD_SYMTYPES=1 V=1
 
+      - name: Capture GSI preprocessor and genksyms inputs
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+          KERNEL_DIR="$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
+          if [[ ! -d "$KERNEL_DIR" || ! -f "$KERNEL_DIR/Makefile" ]]; then
+            echo "Kernel source tree is unavailable; skipping GSI input capture."
+            exit 0
+          fi
+
+          cd "$KERNEL_DIR"
+          mkdir -p out/gsi-genksyms-extra
+
+          echo "=== Existing GSI build artifacts ==="
+          find out/drivers/platform/msm/gsi -maxdepth 1 -type f \\
+            \( -name 'gsi.i' -o -name 'gsi.o' -o -name 'gsi.symtypes' -o -name '.gsi.o.cmd' \) \\
+            -printf '%f %s bytes\\n' 2>/dev/null || true
+
+          # Re-run only Kbuild's preprocessor target. This does not alter the
+          # function declaration, exported symbol, CRC, or module ABI.
+          MAKE_ARGS=(
+            "-j$(nproc --all)"
+            "O=out"
+            "ARCH=${ARCH:-arm64}"
+            "CROSS_COMPILE=aarch64-linux-gnu-"
+            "CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
+            "HOSTCFLAGS=-fcommon"
+            "HOSTCXXFLAGS=-fcommon"
+          )
+
+          if [[ -n "${CUSTOM_CMDS:-}" ]]; then
+            read -r -a CUSTOM_ARGS <<< "$CUSTOM_CMDS"
+          else
+            CUSTOM_ARGS=()
+          fi
+          if [[ -n "${EXTRA_CMDS:-}" ]]; then
+            read -r -a EXTRA_ARGS <<< "$EXTRA_CMDS"
+          else
+            EXTRA_ARGS=()
+          fi
+
+          export PATH="${CLANG_BIN:-/usr/bin}:$PATH"
+          {
+            echo "=== Compiler ==="
+            clang --version || true
+            echo "=== GSI preprocessor target ==="
+            make "${MAKE_ARGS[@]}" CC=clang \\
+              "${CUSTOM_ARGS[@]}" "${EXTRA_ARGS[@]}" \\
+              KBUILD_SYMTYPES=1 V=1 drivers/platform/msm/gsi/gsi.i
+          } > out/gsi-genksyms-extra/gsi-preprocess.log 2>&1 || {
+            status=$?
+            echo "GSI .i target returned status $status; preserving partial diagnostics."
+          }
+
+          for f in \\
+            out/drivers/platform/msm/gsi/gsi.i \\
+            out/drivers/platform/msm/gsi/gsi.symtypes \\
+            out/drivers/platform/msm/gsi/.gsi.o.cmd \\
+            out/drivers/platform/msm/gsi/gsi.o; do
+            if [[ -f "$f" ]]; then
+              cp -f "$f" out/gsi-genksyms-extra/
+            fi
+          done
+
+          echo "=== Captured files ==="
+          find out/gsi-genksyms-extra -maxdepth 1 -type f -printf '%f %s bytes\\n' | sort
+
       - name: Upload GSI genksyms diagnostics
         if: always()
         uses: actions/upload-artifact@v4
@@ -747,6 +815,7 @@ jobs:
             kernel_workspace/android-kernel/out/.config
             kernel_workspace/android-kernel/out/Module.symvers
             kernel_workspace/android-kernel/out/drivers/platform/msm/gsi/**
+            kernel_workspace/android-kernel/out/gsi-genksyms-extra/**
             kernel_workspace/android-kernel/out/**/*.symtypes
             kernel_workspace/android-kernel/out/**/*.cmd
           if-no-files-found: warn

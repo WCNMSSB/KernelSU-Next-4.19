@@ -1,4 +1,4 @@
-name: Build kernel by clang-r487747
+name: Build kernel by clang22
 on:
   watch:
     types: [started]
@@ -793,10 +793,54 @@ jobs:
             echo "GSI .i target returned status $status; preserving partial diagnostics."
           }
 
+          # Capture the exact preprocessed stream consumed by genksyms.
+          # The ordinary gsi.i target above does not define __GENKSYMS__,
+          # so it cannot prove what genksyms actually parsed.
+          GENKSYMS_BIN="scripts/genksyms/genksyms"
+          if [[ -x "$GENKSYMS_BIN" ]]; then
+            cp -f "$GENKSYMS_BIN" out/gsi-genksyms-extra/genksyms.real
+            printf '%s\\n' \
+              '#!/bin/sh' \
+              ': "${GSI_GENKSYMS_CAPTURE:?GSI_GENKSYMS_CAPTURE is not set}"' \
+              ': "${GSI_GENKSYMS_REAL:?GSI_GENKSYMS_REAL is not set}"' \
+              'tee "$GSI_GENKSYMS_CAPTURE" | "$GSI_GENKSYMS_REAL" "$@"' \
+              > "$GENKSYMS_BIN"
+            chmod +x "$GENKSYMS_BIN"
+
+            export GSI_GENKSYMS_CAPTURE="$KERNEL_DIR/out/gsi-genksyms-extra/gsi-genksyms-input.i"
+            export GSI_GENKSYMS_REAL="$KERNEL_DIR/out/gsi-genksyms-extra/genksyms.real"
+
+            # Force only this object to rebuild so the wrapper records the
+            # real __GENKSYMS__ input while preserving the same Kbuild flags.
+            rm -f out/drivers/platform/msm/gsi/gsi.o \
+              out/drivers/platform/msm/gsi/.gsi.o.cmd \
+              out/drivers/platform/msm/gsi/gsi.symtypes
+            make "${MAKE_ARGS[@]}" CC=clang \
+              "${CUSTOM_ARGS[@]}" "${EXTRA_ARGS[@]}" \
+              KBUILD_SYMTYPES=1 V=1 drivers/platform/msm/gsi/gsi.o \
+              > out/gsi-genksyms-extra/gsi-genksyms-rebuild.log 2>&1 || {
+                status=$?
+                echo "GSI object rebuild returned status $status; keeping captured input."
+              }
+
+            # Restore the original host tool before any later workflow steps.
+            cp -f out/gsi-genksyms-extra/genksyms.real "$GENKSYMS_BIN"
+            chmod +x "$GENKSYMS_BIN"
+          else
+            echo "scripts/genksyms/genksyms is unavailable; exact input capture skipped." \
+              | tee -a out/gsi-genksyms-extra/gsi-preprocess.log
+          fi
+
+          # Preserve the hidden Kbuild command file under a non-hidden name
+          # so artifact uploaders cannot silently omit it.
+          if [[ -f out/drivers/platform/msm/gsi/.gsi.o.cmd ]]; then
+            cp -f out/drivers/platform/msm/gsi/.gsi.o.cmd \
+              out/gsi-genksyms-extra/gsi.o.cmd
+          fi
+
           for f in \
             out/drivers/platform/msm/gsi/gsi.i \
             out/drivers/platform/msm/gsi/gsi.symtypes \
-            out/drivers/platform/msm/gsi/.gsi.o.cmd \
             out/drivers/platform/msm/gsi/gsi.o; do
             if [[ -f "$f" ]]; then
               cp -f "$f" out/gsi-genksyms-extra/

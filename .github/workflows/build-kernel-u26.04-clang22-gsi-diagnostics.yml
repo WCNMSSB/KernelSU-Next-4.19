@@ -753,9 +753,9 @@ jobs:
           mkdir -p out/gsi-genksyms-extra
 
           echo "=== Existing GSI build artifacts ==="
-          find out/drivers/platform/msm/gsi -maxdepth 1 -type f \\
-            \( -name 'gsi.i' -o -name 'gsi.o' -o -name 'gsi.symtypes' -o -name '.gsi.o.cmd' \) \\
-            -printf '%f %s bytes\\n' 2>/dev/null || true
+          find out/drivers/platform/msm/gsi -maxdepth 1 -type f \
+            \( -name 'gsi.i' -o -name 'gsi.o' -o -name 'gsi.symtypes' -o -name '.gsi.o.cmd' \) \
+            -printf '%f %s bytes\n' 2>/dev/null || true
 
           # Re-run only Kbuild's preprocessor target. This does not alter the
           # function declaration, exported symbol, CRC, or module ABI.
@@ -785,18 +785,18 @@ jobs:
             echo "=== Compiler ==="
             clang --version || true
             echo "=== GSI preprocessor target ==="
-            make "${MAKE_ARGS[@]}" CC=clang \\
-              "${CUSTOM_ARGS[@]}" "${EXTRA_ARGS[@]}" \\
+            make "${MAKE_ARGS[@]}" CC=clang \
+              "${CUSTOM_ARGS[@]}" "${EXTRA_ARGS[@]}" \
               KBUILD_SYMTYPES=1 V=1 drivers/platform/msm/gsi/gsi.i
           } > out/gsi-genksyms-extra/gsi-preprocess.log 2>&1 || {
             status=$?
             echo "GSI .i target returned status $status; preserving partial diagnostics."
           }
 
-          for f in \\
-            out/drivers/platform/msm/gsi/gsi.i \\
-            out/drivers/platform/msm/gsi/gsi.symtypes \\
-            out/drivers/platform/msm/gsi/.gsi.o.cmd \\
+          for f in \
+            out/drivers/platform/msm/gsi/gsi.i \
+            out/drivers/platform/msm/gsi/gsi.symtypes \
+            out/drivers/platform/msm/gsi/.gsi.o.cmd \
             out/drivers/platform/msm/gsi/gsi.o; do
             if [[ -f "$f" ]]; then
               cp -f "$f" out/gsi-genksyms-extra/
@@ -804,7 +804,7 @@ jobs:
           done
 
           echo "=== Captured files ==="
-          find out/gsi-genksyms-extra -maxdepth 1 -type f -printf '%f %s bytes\\n' | sort
+          find out/gsi-genksyms-extra -maxdepth 1 -type f -printf '%f %s bytes\n' | sort
 
       - name: Upload GSI genksyms diagnostics
         if: always()

@@ -1,0 +1,813 @@
+name: Build kernel by clang-r487747
+on:
+  watch:
+    types: [started]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build Kernel by ${{ github.actor }}
+    runs-on: ubuntu-26.04
+    if: github.event.repository.owner.id == github.event.sender.id
+
+    env:
+      CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_HARDLINK: "true"
+      CI: "false"
+
+    steps:
+      - name: Checkout workflow
+        uses: actions/checkout@v4
+
+      - name: Prepare Configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CONFIG_ENV_FILE="$(sed -n 's/^[[:space:]]*CONFIG_ENV[[:space:]]*=[[:space:]]*//p' config.env | head -n 1)"
+          if [[ -z "$CONFIG_ENV_FILE" || ! -f "$CONFIG_ENV_FILE" ]]; then
+            echo "CONFIG_ENV in config.env is empty or points to a missing file."
+            exit 1
+          fi
+
+          read_config() {
+            local key="$1"
+            sed -n \
+              -e "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*//p" \
+              -e "s/^[[:space:]]*${key}[[:space:]]*:[[:space:]]*//p" \
+              "$CONFIG_ENV_FILE" | head -n 1 | sed -e 's/[[:space:]]*$//' -e 's/^["'\'']//;s/["'\'']$//'
+          }
+
+          for key in \
+            KERNEL_SOURCE KERNEL_SOURCE_BRANCH KERNEL_CONFIG KERNEL_IMAGE_NAME ARCH \
+            ENABLE_KERNELSU KERNELSU_TAG ADD_OVERLAYFS_CONFIG DISABLE_CC_WERROR \
+            ENABLE_CCACHE NEED_DTBO BUILD_BOOT_IMG SOURCE_BOOT_IMAGE ENABLE_LXC \
+            DISABLE_FST ENABLE_NETHUNTER USE_GCC UPLOADNAME
+          do
+            value="$(read_config "$key")"
+
+            # This source tree stores the Snapdragon 865 / kona defconfig
+            # under arch/arm64/configs/vendor/, not at the configs root.
+            # Normalize the short config name to its actual Kbuild target.
+            if [[ "$key" == "KERNEL_CONFIG" && "$value" == "kona_defconfig" ]]; then
+              value="vendor/kona_defconfig"
+              echo "Using Qualcomm vendor defconfig: $value"
+            fi
+
+            if [[ -n "$value" ]]; then
+              printf '%s=%s\n' "$key" "$value" >> "$GITHUB_ENV"
+            fi
+          done
+
+          # DISABLE_LTO is reserved by the kernel Makefile.
+          # Use a separate workflow-only variable to avoid overriding Kbuild.
+          DISABLE_LTO_BUILD_VALUE="$(read_config 'DISABLE-LTO')"
+          if [[ -z "$DISABLE_LTO_BUILD_VALUE" ]]; then
+            DISABLE_LTO_BUILD_VALUE="$(read_config 'DISABLE_LTO_BUILD')"
+          fi
+          echo "DISABLE_LTO_BUILD=${DISABLE_LTO_BUILD_VALUE:-false}" >> "$GITHUB_ENV"
+
+          # Preserve the original colon-style command values, e.g. EXTRA_CMDS: LD=ld.lld.
+          EXTRA_CMDS_VALUE="$(read_config 'EXTRA_CMDS')"
+          CUSTOM_CMDS_VALUE="$(read_config 'CUSTOM_CMDS')"
+          echo "EXTRA_CMDS=${EXTRA_CMDS_VALUE}" >> "$GITHUB_ENV"
+          echo "CUSTOM_CMDS=${CUSTOM_CMDS_VALUE}" >> "$GITHUB_ENV"
+
+          # Defaults for optional settings. Values must be read from the config file
+          # in this step; entries written to GITHUB_ENV are only available in later steps.
+          # This workflow intentionally builds with Clang, even if config.env
+          # still contains USE_GCC=true from an older GCC-based workflow.
+          echo "USE_GCC=false" >> "$GITHUB_ENV"
+          UPLOADNAME_VALUE="$(read_config 'UPLOADNAME')"
+          echo "UPLOADNAME=${UPLOADNAME_VALUE:-}" >> "$GITHUB_ENV"
+
+          # Safe defaults for optional feature switches.
+          for key in ENABLE_KERNELSU ADD_OVERLAYFS_CONFIG DISABLE_CC_WERROR             ENABLE_CCACHE NEED_DTBO BUILD_BOOT_IMG ENABLE_LXC             DISABLE_FST ENABLE_NETHUNTER
+          do
+            value="$(read_config "$key")"
+            if [[ -z "$value" ]]; then
+              case "$key" in
+                ENABLE_CCACHE) value="false" ;;
+                *) value="false" ;;
+              esac
+              echo "$key=$value" >> "$GITHUB_ENV"
+            fi
+          done
+
+          echo "Configuration file: $CONFIG_ENV_FILE"
+
+      - name: Set swap to 10G
+        uses: pierotofy/set-swap-space@master
+        with:
+          swap-size-gb: 10
+
+      - name: Setup build kernel environment
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "BUILD_TIME=$(TZ=Asia/Shanghai date '+%Y%m%d%H%M')" >> "$GITHUB_ENV"
+
+          DEVICE_VALUE="$(echo "$KERNEL_CONFIG" | sed 's!vendor/!!;s/_defconfig//;s/_user//;s/-perf//')"
+          echo "DEVICE=$DEVICE_VALUE" >> "$GITHUB_ENV"
+
+          sudo apt-get update
+          sudo apt-get install -y \
+            curl python-is-python3 python3 python3-pip \
+            llvm lld clang clang-22 lld-22 llvm-22 wget vim git ccache \
+            automake flex lzop bison gperf build-essential patch zip \
+            zlib1g-dev g++-multilib libxml2-utils bzip2 \
+            libbz2-dev libbz2-1.0 libghc-bzlib-dev \
+            squashfs-tools pngcrush schedtool dpkg-dev \
+            lz4 make optipng maven libssl-dev pwgen \
+            libswitch-perl policycoreutils minicom \
+            libxml-sax-base-perl libxml-simple-perl bc \
+            libc6-dev-i386 libncurses-dev \
+            x11proto-core-dev libx11-dev lib32z1-dev \
+            libgl1-mesa-dev xsltproc unzip \
+            device-tree-compiler kmod \
+            binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi
+
+          mkdir -p "$GITHUB_WORKSPACE/kernel_workspace"
+
+      - name: Download and validate clang-r487747
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace"
+
+          mkdir -p clang-aosp
+          wget -O clang-r487747.tar.xz \
+            "https://github.com/tomxi1997/build-aosp-clang-for-arm64/releases/download/v14/clang-r487747.tar.xz"
+
+          tar -xf clang-r487747.tar.xz -C clang-aosp
+
+          CLANG_BIN="$PWD/clang-aosp/clang-r487747/bin"
+          ARCHIVE_CLANG="$CLANG_BIN/clang-17"
+
+          echo "=== Runner architecture ==="
+          uname -m
+          echo "=== Downloaded compiler file ==="
+          if [[ -e "$ARCHIVE_CLANG" ]]; then
+            file "$ARCHIVE_CLANG" || true
+            readelf -h "$ARCHIVE_CLANG" 2>/dev/null || true
+          else
+            echo "Expected compiler not found: $ARCHIVE_CLANG"
+          fi
+
+          # The archive's clang-17 may target a different host architecture.
+          # Validate by executing it, not merely by checking its permissions.
+          USE_ARCHIVE_CLANG=false
+          if [[ -x "$ARCHIVE_CLANG" ]] && "$ARCHIVE_CLANG" --version >/tmp/archive-clang-version.txt 2>/tmp/archive-clang-error.txt; then
+            USE_ARCHIVE_CLANG=true
+          else
+            echo "::warning::The downloaded clang-17 cannot run on this GitHub Actions runner."
+            cat /tmp/archive-clang-error.txt 2>/dev/null || true
+          fi
+
+          if [[ "$USE_ARCHIVE_CLANG" == "true" ]]; then
+            if [[ ! -e "$CLANG_BIN/clang" ]]; then
+              ln -s clang-17 "$CLANG_BIN/clang"
+            fi
+
+            if [[ ! -e "$CLANG_BIN/ld.lld" && -x "$CLANG_BIN/lld" ]]; then
+              ln -s lld "$CLANG_BIN/ld.lld"
+            fi
+
+            if [[ ! -x "$CLANG_BIN/ld.lld" ]]; then
+              echo "The downloaded toolchain does not contain a runnable LLD linker."
+              exit 1
+            fi
+
+            echo "CLANG_BIN=$CLANG_BIN" >> "$GITHUB_ENV"
+            echo "Using downloaded clang-r487747."
+            "$CLANG_BIN/clang" --version
+            "$CLANG_BIN/ld.lld" --version
+          else
+            # The archived clang-r487747 binary is not runnable on this x64
+            # runner. Prefer the explicit LLVM 22 toolchain on Ubuntu 26.04.
+            if command -v clang-22 >/dev/null 2>&1 && command -v ld.lld-22 >/dev/null 2>&1; then
+              SYSTEM_CLANG="$(readlink -f "$(command -v clang-22)")"
+              SYSTEM_LLD="$(readlink -f "$(command -v ld.lld-22)")"
+            else
+              echo "Clang/LLD 22 is not installed on this runner."
+              exit 1
+            fi
+
+            CLANG_BIN="$(dirname "$SYSTEM_CLANG")"
+            if [[ ! -x "$CLANG_BIN/clang" || ! -x "$CLANG_BIN/ld.lld" ]]; then
+              echo "The resolved LLVM 22 toolchain directory is incomplete: $CLANG_BIN"
+              exit 1
+            fi
+
+            echo "CLANG_BIN=$CLANG_BIN" >> "$GITHUB_ENV"
+            echo "Using Ubuntu 26.04 LLVM 22 fallback; this is not clang-r487747."
+            "$CLANG_BIN/clang" --version
+            "$CLANG_BIN/ld.lld" --version
+          fi
+
+      - name: Download kernel source
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace"
+          git clone --depth=1 --branch "$KERNEL_SOURCE_BRANCH" \
+            "$KERNEL_SOURCE" android-kernel
+
+          # Use Clang's integrated assembler instead of the host /usr/bin/as.
+          # The kernel tree forces -no-integrated-as in these two Makefiles.
+          cd "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
+          sed -i '/^[[:space:]]*CLANG_FLAGS[[:space:]]*+=[[:space:]]*-no-integrated-as[[:space:]]*$/d' Makefile
+          sed -i 's/-no-integrated-as[[:space:]]*//' arch/arm64/kernel/vdso32/Makefile
+
+          if grep -n -- '-no-integrated-as' Makefile arch/arm64/kernel/vdso32/Makefile; then
+            echo "Failed to remove forced external assembler flags."
+            exit 1
+          fi
+
+          # The VDSO note.S declares .note.Linux with alloc flags ("a").
+          # BUILD_SALT used ELFNOTE(...), whose default flags are empty,
+          # causing LLVM IAS to reject the second declaration of that section.
+          python3 - <<'PY_PATCH'
+          from pathlib import Path
+          p = Path("include/linux/build-salt.h")
+          s = p.read_text()
+          slash = chr(92)
+          old = "#define BUILD_SALT " + slash + "\n" + "       ELFNOTE(Linux, LINUX_ELFNOTE_BUILD_SALT, .asciz CONFIG_BUILD_SALT)"
+          new = (
+              "#define BUILD_SALT " + slash + "\n"
+              "       ELFNOTE_START(Linux, LINUX_ELFNOTE_BUILD_SALT, \"a\") " + slash + "\n"
+              "       .asciz CONFIG_BUILD_SALT ; " + slash + "\n"
+              "       ELFNOTE_END"
+          )
+          if old not in s:
+              raise SystemExit("Expected BUILD_SALT definition not found; refusing to patch.")
+          p.write_text(s.replace(old, new, 1))
+          PY_PATCH
+
+          grep -n -A4 '^#define BUILD_SALT' include/linux/build-salt.h
+
+          # LLVM IAS does not accept this legacy 68-bit literal in an AArch64
+          # LDR pseudo-instruction. Build the exact 4x32-bit vector [1, 2, 3, 0]
+          # with ordinary AArch64 instructions instead; the AES algorithm is unchanged.
+          python3 - <<'PY_COMPAT'
+          from pathlib import Path
+
+          aes_path = Path("arch/arm64/crypto/aes-modes.S")
+          aes = aes_path.read_text()
+          old_aes = "\tldr\t\tq8, =0x30000000200000001\t/* addends 1,2,3[,0] */"
+          new_aes = (
+              "\tmovz\t\tx7, #1\n"
+              "\tmovk\t\tx7, #2, lsl #32\n"
+              "\tmov\t\tx8, #3\n"
+              "\tins\t\tv8.d[0], x7\n"
+              "\tins\t\tv8.d[1], x8\t\t/* addends 1,2,3,0 */"
+          )
+          if old_aes not in aes:
+              raise SystemExit("Expected AES CTR literal not found; refusing to patch.")
+          aes_path.write_text(aes.replace(old_aes, new_aes, 1))
+
+          # Clang treats old-style empty parameter lists as an error under
+          # -Werror=strict-prototypes. Adding void does not change behavior.
+          sysopt_path = Path("kernel/cgroup/smart_sysopt.c")
+          sysopt = sysopt_path.read_text()
+          old_sig = "static int __init smt_sysopt_init()"
+          new_sig = "static int __init smt_sysopt_init(void)"
+          if old_sig not in sysopt:
+              raise SystemExit("Expected smt_sysopt_init declaration not found; refusing to patch.")
+          sysopt_path.write_text(sysopt.replace(old_sig, new_sig, 1))
+
+          # ProductConfig.h is an optional product-generated header. The source
+          # already provides safe defaults (both FEAT_* macros become 0) when
+          # the header is absent, so include it only when it exists.
+          avc_path = Path("security/selinux/avc.c")
+          avc = avc_path.read_text()
+          old_include = "#include <config/ProductConfig.h>"
+          new_include = (
+              "#if __has_include(<config/ProductConfig.h>)\n"
+              "#include <config/ProductConfig.h>\n"
+              "#endif"
+          )
+          if old_include not in avc:
+              raise SystemExit("Expected ProductConfig.h include not found; refusing to patch.")
+          avc_path.write_text(avc.replace(old_include, new_include, 1))
+
+          # Clang 22 diagnoses this legacy empty parameter list under
+          # -Werror=strict-prototypes. Adding void preserves the function ABI.
+          task_mmu_path = Path("fs/proc/task_mmu.c")
+          task_mmu = task_mmu_path.read_text()
+          old_swap_sig = "unsigned long sum_storage_swap_out ()"
+          new_swap_sig = "unsigned long sum_storage_swap_out(void)"
+          if old_swap_sig not in task_mmu:
+              raise SystemExit("Expected sum_storage_swap_out declaration not found; refusing to patch.")
+          task_mmu_path.write_text(task_mmu.replace(old_swap_sig, new_swap_sig, 1))
+
+          # The FTS touchscreen header already declares getDev/getClient with
+          # void prototypes. Match the implementations to those declarations
+          # to satisfy Clang's -Wstrict-prototypes check.
+          fts_io_path = Path("drivers/input/touchscreen/st/fts_lib/ftsIO.c")
+          fts_io = fts_io_path.read_text()
+          fts_replacements = {
+              "struct device *getDev()": "struct device *getDev(void)",
+              "struct i2c_client *getClient()": "struct i2c_client *getClient(void)",
+          }
+          for old_sig, new_sig in fts_replacements.items():
+              if old_sig not in fts_io:
+                  raise SystemExit(f"Expected FTS function declaration not found: {old_sig}")
+              fts_io = fts_io.replace(old_sig, new_sig, 1)
+          fts_io_path.write_text(fts_io)
+
+          # The PICO-added full-duplex helper returns spidev_sync()'s byte
+          # count/status, but its legacy definition omitted the return type.
+          # Keep external linkage and use ssize_t, matching the neighboring
+          # spidev_sync/read/write helpers.
+          spidev_path = Path("drivers/spi/spidev.c")
+          spidev = spidev_path.read_text()
+          old_spidev_sig = "\nspidev_sync_read_write(struct spidev_data *spidev, size_t len)"
+          new_spidev_sig = "\nssize_t\nspidev_sync_read_write(struct spidev_data *spidev, size_t len)"
+          if old_spidev_sig not in spidev:
+              raise SystemExit("Expected spidev_sync_read_write declaration not found; refusing to patch.")
+          spidev_path.write_text(spidev.replace(old_spidev_sig, new_spidev_sig, 1))
+
+          # timestamp() is implemented in ftsTime.c, not ftsIO.c.
+          fts_time_path = Path("drivers/input/touchscreen/st/fts_lib/ftsTime.c")
+          fts_time = fts_time_path.read_text()
+          old_timestamp_sig = "char *timestamp()"
+          new_timestamp_sig = "char *timestamp(void)"
+          if old_timestamp_sig not in fts_time:
+              raise SystemExit("Expected timestamp declaration not found in ftsTime.c; refusing to patch.")
+          fts_time_path.write_text(fts_time.replace(old_timestamp_sig, new_timestamp_sig, 1))
+
+                   # Remove the unused transport local only inside
+          # vs_session_handle_message(). Match the function body rather
+          # than assuming an exact declaration order or indentation.
+          import re
+
+          session_path = Path("drivers/vservices/session.c")
+          session_src = session_path.read_text()
+
+          func_match = re.search(
+              r'\bvs_session_handle_message\s*\([^;]*?\)\s*\{',
+              session_src,
+              re.S
+          )
+          if not func_match:
+              raise SystemExit(
+                  "vs_session_handle_message() not found; refusing to patch."
+              )
+
+          body_start = func_match.end()
+          depth = 1
+          pos = body_start
+
+          while pos < len(session_src) and depth:
+              if session_src[pos] == '{':
+                  depth += 1
+              elif session_src[pos] == '}':
+                  depth -= 1
+              pos += 1
+
+          if depth != 0:
+              raise SystemExit(
+                  "Unmatched braces in vs_session_handle_message()."
+              )
+
+          body = session_src[body_start:pos - 1]
+
+          # Remove either a separate declaration + assignment, or a
+          # declaration initialized directly from session->transport.
+          body, removed_decl = re.subn(
+              r'^[ \t]*struct[ \t]+vs_transport[ \t]*\*[ \t]*transport'
+              r'[ \t]*(?:=[^;]*)?;[ \t]*\n',
+              '',
+              body,
+              count=1,
+              flags=re.M
+          )
+
+          body, removed_assign = re.subn(
+              r'^[ \t]*transport[ \t]*=[ \t]*session->transport'
+              r'[ \t]*;[ \t]*\n',
+              '',
+              body,
+              count=1,
+              flags=re.M
+          )
+
+          if removed_decl or removed_assign:
+              session_src = (
+                  session_src[:body_start] + body + session_src[pos - 1:]
+              )
+              session_path.write_text(session_src)
+              print(
+                  "Removed unused transport local:",
+                  f"declaration={removed_decl}, assignment={removed_assign}"
+              )
+          else:
+              print(
+                  "No unused transport declaration found; "
+                  "source may already be patched."
+              )
+          # ProductConfig.h is optional in this build environment.
+          # cmdline.c already provides safe defaults for both FEAT_* macros.
+          cmdline_path = Path("fs/proc/cmdline.c")
+          cmdline = cmdline_path.read_text()
+
+          old_include = "#include <config/ProductConfig.h>"
+          new_include = (
+              "#if __has_include(<config/ProductConfig.h>)\n"
+              "#include <config/ProductConfig.h>\n"
+              "#endif"
+          )
+
+          if old_include not in cmdline:
+              raise SystemExit(
+                  "Expected ProductConfig.h include in fs/proc/cmdline.c not found."
+              )
+
+          cmdline_path.write_text(cmdline.replace(old_include, new_include, 1))
+          PY_COMPAT
+
+          grep -n -A5 -B2 'movz.*x7, #1' arch/arm64/crypto/aes-modes.S
+          grep -n 'smt_sysopt_init(void)' kernel/cgroup/smart_sysopt.c
+          grep -n 'sum_storage_swap_out(void)' fs/proc/task_mmu.c
+          grep -n -A3 -B1 '__has_include(<config/ProductConfig.h>)' security/selinux/avc.c
+          grep -n 'timestamp(void)' drivers/input/touchscreen/st/fts_lib/ftsTime.c
+          grep -n -A1 'spidev_sync_read_write' drivers/spi/spidev.c
+
+      - name: Apply repository patches
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PATCH_DIR="$GITHUB_WORKSPACE/patches"
+          KERNEL_DIR="$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
+
+          if [[ ! -d "$PATCH_DIR" ]]; then
+            echo "No patches/ directory found; skipping repository patches."
+            exit 0
+          fi
+
+          mapfile -d '' PATCH_FILES < <(
+            find "$PATCH_DIR" -type f \( -iname '*.patch' -o -iname '*.diff' \) -print0 | sort -z
+          )
+
+          if [[ "${#PATCH_FILES[@]}" -eq 0 ]]; then
+            echo "No .patch or .diff files found in $PATCH_DIR; skipping."
+            exit 0
+          fi
+
+          cd "$KERNEL_DIR"
+          echo "Found ${#PATCH_FILES[@]} patch file(s)."
+
+          for patch_file in "${PATCH_FILES[@]}"; do
+            echo
+            echo "=================================================="
+            echo "Checking patch: ${patch_file#"$GITHUB_WORKSPACE"/}"
+            echo "=================================================="
+
+            # Repository patches must use standard a/ and b/ prefixes.
+            # Stop immediately if a patch does not match this source revision.
+            if ! patch --batch --forward --dry-run -p1 -i "$patch_file"; then
+              echo "::error::Patch does not apply cleanly: $patch_file"
+              echo "Check its source revision, strip level, or whether an earlier patch already changed the same lines."
+              exit 1
+            fi
+
+            patch --batch --forward -p1 -i "$patch_file"
+            echo "Applied: ${patch_file#"$GITHUB_WORKSPACE"/}"
+          done
+
+          echo
+          echo "All repository patches applied successfully."
+
+      - name: Download source boot image
+        if: env.BUILD_BOOT_IMG == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace"
+
+          wget -O boot-source.img "$SOURCE_BOOT_IMAGE"
+          test -s boot-source.img
+          echo "HAVE_SOURCE_BOOT_IMAGE=true" >> "$GITHUB_ENV"
+
+      - name: Setup KernelSU-Next
+        if: env.ENABLE_KERNELSU == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
+          KSU_REF="${KERNELSU_TAG:-next}"
+          curl -LSs "https://raw.githubusercontent.com/rifsxd/KernelSU-Next/${KSU_REF}/kernel/setup.sh" | bash -s "$KSU_REF"
+
+      - name: Setup Configuration for Kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
+
+          CONFIGS_DIR="arch/${ARCH}/configs"
+          CONFIG_FILE="${CONFIGS_DIR}/${KERNEL_CONFIG}"
+
+          # Some kernel trees place device defconfigs in subdirectories.
+          # Resolve the exact filename instead of assuming it is at configs/.
+          if [[ ! -f "$CONFIG_FILE" ]]; then
+            # Qualcomm vendor defconfigs are commonly stored in configs/vendor/.
+            VENDOR_CONFIG="${CONFIGS_DIR}/vendor/$(basename "$KERNEL_CONFIG")"
+            if [[ -f "$VENDOR_CONFIG" ]]; then
+              CONFIG_FILE="$VENDOR_CONFIG"
+              echo "Found Qualcomm vendor defconfig at: $CONFIG_FILE"
+            fi
+          fi
+
+          if [[ ! -f "$CONFIG_FILE" ]]; then
+            mapfile -t CONFIG_MATCHES < <(
+              find "$CONFIGS_DIR" -type f -name "$(basename "$KERNEL_CONFIG")" -print 2>/dev/null | sort
+            )
+
+            if [[ "${#CONFIG_MATCHES[@]}" -eq 1 ]]; then
+              CONFIG_FILE="${CONFIG_MATCHES[0]}"
+              echo "Found defconfig at: $CONFIG_FILE"
+            elif [[ "${#CONFIG_MATCHES[@]}" -gt 1 ]]; then
+              echo "Multiple defconfigs named $(basename "$KERNEL_CONFIG") were found:"
+              printf '  %s\n' "${CONFIG_MATCHES[@]}"
+              echo "Please set KERNEL_CONFIG to the intended relative path under $CONFIGS_DIR."
+              exit 1
+            else
+              echo "Kernel config not found: $CONFIG_FILE"
+              echo "Available matching defconfigs:"
+              find "$CONFIGS_DIR" -type f \( -iname '*kona*' -o -iname '*defconfig*' \) -print 2>/dev/null | sort | sed -n '1,100p' 
+              exit 1
+            fi
+          fi
+
+          # Kbuild expects the path relative to arch/<ARCH>/configs for
+          # nested defconfigs, e.g. vendor/kona_defconfig.
+          CONFIG_TARGET="${CONFIG_FILE#${CONFIGS_DIR}/}"
+          echo "KERNEL_CONFIG_TARGET=$CONFIG_TARGET" >> "$GITHUB_ENV"
+
+          {
+            echo "CONFIG_MODULES=y"
+            if [[ "$ENABLE_KERNELSU" == "true" ]]; then
+              echo "CONFIG_KSU=y"
+            fi
+          } >> "$CONFIG_FILE"
+
+          if [[ "$ADD_OVERLAYFS_CONFIG" == "true" ]]; then
+            echo "CONFIG_OVERLAY_FS=y" >> "$CONFIG_FILE"
+          fi
+
+          if [[ "$DISABLE_LTO_BUILD" == "true" ]]; then
+            sed -i \
+              -e 's/^CONFIG_LTO=y$/CONFIG_LTO=n/' \
+              -e 's/^CONFIG_LTO_CLANG=y$/CONFIG_LTO_CLANG=n/' \
+              -e 's/^CONFIG_THINLTO=y$/CONFIG_THINLTO=n/' \
+              "$CONFIG_FILE"
+            {
+              echo "CONFIG_LTO_NONE=y"
+              echo "# CONFIG_LTO_CLANG_THIN is not set"
+            } >> "$CONFIG_FILE"
+          fi
+
+          if [[ "$DISABLE_CC_WERROR" == "true" ]]; then
+            echo "CONFIG_CC_WERROR=n" >> "$CONFIG_FILE"
+          fi
+
+          if [[ "$DISABLE_FST" == "true" ]]; then
+            sed -i \
+              's/^CONFIG_CC_STACKPROTECTOR_STRONG=y/# CONFIG_CC_STACKPROTECTOR_STRONG is not set/' \
+              "$CONFIG_FILE"
+          fi
+
+      - name: Setup LXC
+        if: env.ENABLE_LXC == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
+
+          rm -rf utils
+          git clone --depth=1 \
+            https://github.com/tomxi1997/lxc-docker-support-for-android.git utils
+
+          grep -qxF 'source "utils/Kconfig"' Kconfig || echo 'source "utils/Kconfig"' >> Kconfig
+
+          CONFIG_FILE="arch/${ARCH}/configs/${KERNEL_CONFIG_TARGET:-$KERNEL_CONFIG}"
+          if [[ ! -f "$CONFIG_FILE" ]]; then
+            echo "Resolved kernel config not found for LXC setup: $CONFIG_FILE"
+            exit 1
+          fi
+          {
+            echo "CONFIG_DOCKER=y"
+            echo "CONFIG_BINFMT_MISC=y"
+          } >> "$CONFIG_FILE"
+
+          sed -i '/CONFIG_ANDROID_PARANOID_NETWORK/d' "$CONFIG_FILE"
+          echo "# CONFIG_ANDROID_PARANOID_NETWORK is not set" >> "$CONFIG_FILE"
+
+          chmod +x utils/runcpatch.sh
+
+          if [[ -f kernel/cgroup/cgroup.c ]]; then
+            sh utils/runcpatch.sh "$PWD/kernel/cgroup/cgroup.c"
+          fi
+
+          if [[ -f kernel/cgroup.c ]]; then
+            sh utils/runcpatch.sh "$PWD/kernel/cgroup.c"
+          fi
+
+          if [[ -f net/netfilter/xt_qtaguid.c && -f utils/xt_qtaguid.patch ]]; then
+            patch -p0 < utils/xt_qtaguid.patch
+          fi
+
+      - name: Setup Kali-Nethunter
+        if: env.ENABLE_NETHUNTER == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
+
+          git clone --depth=1 https://github.com/tomxi1997/kali-nethunter_patches.git
+          patch -p1 < kali-nethunter_patches/add-rtl88xxau-5.6.4.2-drivers.patch
+          patch -p1 < kali-nethunter_patches/add-wifi-injection-4.14.patch
+          patch -p1 < kali-nethunter_patches/fix-ath9k-naming-conflict.patch
+
+          git clone --depth=1 https://github.com/Biohazardousrom/Kali-defconfig-checker.git kali
+          cd kali
+          chmod +x *.sh check-kernel-config
+          ./check-kernel-config \
+            "$GITHUB_WORKSPACE/kernel_workspace/android-kernel/arch/${ARCH}/configs/${KERNEL_CONFIG_TARGET:-$KERNEL_CONFIG}" -w
+
+      - name: Setup ccache
+        if: ${{ env.ENABLE_CCACHE == 'true' }}
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: build-kernel-${{ env.DEVICE }}-${{ env.UPLOADNAME }}
+          max-size: 2G
+
+      - name: Build kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
+
+          export KBUILD_BUILD_HOST=Github-Action
+          export KBUILD_BUILD_USER="$(echo "${{ github.actor }}" | tr '[:upper:]' '[:lower:]')"
+          export PATH="$CLANG_BIN:$PATH"
+
+          echo "Compiler:"
+          clang --version
+          ld.lld --version
+
+          # Use Clang for compilation, with GNU cross-binutils for the
+          # AArch64 and ARM32 targets. These prefixes match Ubuntu 26.04 packages.
+          if ! command -v aarch64-linux-gnu-ld >/dev/null 2>&1; then
+            echo "Missing AArch64 cross-binutils (aarch64-linux-gnu-ld)."
+            exit 1
+          fi
+          if ! command -v arm-linux-gnueabi-ld >/dev/null 2>&1; then
+            echo "Missing ARM32 cross-binutils (arm-linux-gnueabi-ld)."
+            exit 1
+          fi
+
+          MAKE_ARGS=(
+          "-j$(nproc --all)"
+          "O=out"
+          "ARCH=${ARCH}"
+          "CROSS_COMPILE=aarch64-linux-gnu-"
+          "CROSS_COMPILE_ARM32=arm-linux-gnueabi-"
+          "HOSTCFLAGS=-fcommon"
+          "HOSTCXXFLAGS=-fcommon"
+          )
+
+          if [[ -n "${CUSTOM_CMDS:-}" ]]; then
+            read -r -a CUSTOM_ARGS <<< "$CUSTOM_CMDS"
+          else
+            CUSTOM_ARGS=()
+          fi
+
+          if [[ -n "${EXTRA_CMDS:-}" ]]; then
+            read -r -a EXTRA_ARGS <<< "$EXTRA_CMDS"
+          else
+            EXTRA_ARGS=()
+          fi
+
+          if [[ "${ENABLE_CCACHE:-false}" == "true" ]]; then
+            echo "Building with Clang + ccache."
+            COMPILER_ARGS=(CC="ccache clang")
+          else
+            echo "Building with Clang."
+            COMPILER_ARGS=(CC=clang)
+          fi
+
+          make "${MAKE_ARGS[@]}" "${COMPILER_ARGS[@]}" \
+          "${CUSTOM_ARGS[@]}" "${EXTRA_ARGS[@]}" \
+          V=1 "${KERNEL_CONFIG_TARGET:-$KERNEL_CONFIG}"
+
+          make "${MAKE_ARGS[@]}" "${COMPILER_ARGS[@]}" \
+          "${CUSTOM_ARGS[@]}" "${EXTRA_ARGS[@]}" V=1
+
+      - name: Check kernel output files
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace"
+
+          IMAGE_PATH="android-kernel/out/arch/${ARCH}/boot/${KERNEL_IMAGE_NAME}"
+          if [[ -s "$IMAGE_PATH" ]]; then
+            echo "CHECK_FILE_IS_OK=true" >> "$GITHUB_ENV"
+          else
+            echo "Kernel output image is missing or empty: $IMAGE_PATH"
+            exit 1
+          fi
+
+          if [[ "$NEED_DTBO" == "true" ]]; then
+            if [[ -s android-kernel/out/arch/${ARCH}/boot/dtbo.img ]]; then
+              echo "CHECK_DTBO_IS_OK=true" >> "$GITHUB_ENV"
+            else
+              echo "DTBO image is missing or empty."
+              exit 1
+            fi
+          else
+            echo "CHECK_DTBO_IS_OK=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Make AnyKernel3
+        if: env.CHECK_FILE_IS_OK == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace"
+
+          git clone --depth=1 https://github.com/tomxi1997/AnyKernel3.git AnyKernel3
+          cp "android-kernel/out/arch/${ARCH}/boot/${KERNEL_IMAGE_NAME}" AnyKernel3/
+
+          if [[ "${NEED_DTBO}" == "true" ]]; then
+            cp "android-kernel/out/arch/${ARCH}/boot/dtbo.img" AnyKernel3/
+          fi
+
+          rm -rf AnyKernel3/.git AnyKernel3/.gitignore AnyKernel3/README.md
+
+      - name: Make boot image with magiskboot
+        if: env.HAVE_SOURCE_BOOT_IMAGE == 'true' && env.CHECK_FILE_IS_OK == 'true' && env.BUILD_BOOT_IMG == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/kernel_workspace"
+
+          wget -O magisk.tar.xz \
+            https://github.com/tomxi1997/KernelSU-Next-Action/releases/download/v1/magiskboot.tar.xz
+          tar -xf magisk.tar.xz
+
+          chmod +x magiskboot
+          mkdir -p tmp
+          cp magiskboot tmp/
+          cp boot-source.img tmp/boot.img
+
+          cd tmp
+          ./magiskboot unpack boot.img
+          if [[ ! -f kernel ]]; then
+            echo "The source boot image did not unpack to a kernel file."
+            exit 1
+          fi
+
+          rm -f kernel
+          cp "../android-kernel/out/arch/${ARCH}/boot/${KERNEL_IMAGE_NAME}" kernel
+          ./magiskboot repack boot.img
+
+          test -s new-boot.img
+          cp new-boot.img "$GITHUB_WORKSPACE/kernel_workspace/boot.img"
+          echo "MAKE_BOOT_IMAGE_IS_OK=true" >> "$GITHUB_ENV"
+
+      - name: Upload kernel Image
+        if: env.CHECK_FILE_IS_OK == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.KERNEL_IMAGE_NAME }}${{ env.UPLOADNAME }}-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
+          path: kernel_workspace/android-kernel/out/arch/${{ env.ARCH }}/boot/${{ env.KERNEL_IMAGE_NAME }}
+          if-no-files-found: error
+
+      - name: Upload AnyKernel3
+        if: env.CHECK_FILE_IS_OK == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: AnyKernel3${{ env.UPLOADNAME }}-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
+          path: kernel_workspace/AnyKernel3/*
+          if-no-files-found: error
+
+      - name: Upload DTBO image
+        if: env.CHECK_DTBO_IS_OK == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dtbo-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
+          path: kernel_workspace/android-kernel/out/arch/${{ env.ARCH }}/boot/dtbo.img
+          if-no-files-found: error
+
+      - name: Upload boot image
+        if: env.MAKE_BOOT_IMAGE_IS_OK == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot${{ env.UPLOADNAME }}-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
+          path: kernel_workspace/boot.img
+          if-no-files-found: error
